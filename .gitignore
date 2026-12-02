@@ -1,0 +1,12 @@
+# 大文件与产物一律不入库；来源与复原方式见 docs/provenance.md 与 tools/fork_baseline.py
+out/
+build/
+datasets/
+assets/
+data/visbench52/
+data/m3fd_person/
+export/*.onnx
+export/*.npz
+__pycache__/
+*.pyc
+.pytest_cache/

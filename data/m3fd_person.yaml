@@ -1,0 +1,7 @@
+path: D:/Yolo_Red/data/m3fd_person
+train: images/train
+val: images/val
+test: images/test
+nc: 1
+names:
+- person

@@ -1,0 +1,6 @@
+path: data/visbench52
+train: vis
+val: vis
+test: vis
+nc: 1
+names: [person]
