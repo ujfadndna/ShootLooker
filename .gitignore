@@ -17,3 +17,7 @@ data/visbench300/labels.cache
 data/visbench300/*.cache
 NUL
 data/calib_live/images/
+data/spl-open-data/
+data/nba-clips/
+data/nba-clips-saveerjain/
+/yolov8n-pose.pt

@@ -28,6 +28,10 @@ def iter_records(path):
                 continue
             line_i += 1
             obj = json.loads(line)
+            if obj.get("dev") in ("spl-replay", "nba-clip"):
+                # 重放源：一行=一帧真实采样，ms 恒定不构成"发送重复"，不去重
+                out.append(dict(u=len(out), obj=obj, line_i=line_i))
+                continue
             key = json.dumps(obj.get("ms"), sort_keys=True)
             if key is not None and key == prev_key:
                 continue                                    # 同一次推理的重复快照
@@ -58,7 +62,12 @@ def estimate_period(frames, fps_override=None):
     """
     if fps_override:
         return 1000.0 / float(fps_override), False
-    if any(f["obj"].get("dev") == "sim-replay" for f in frames):
+    devs = {f["obj"].get("dev") for f in frames}
+    if devs & {"spl-replay", "nba-clip"}:
+        # 重放源：一行=一帧真实采样，无发送重复 → 周期直接取 ms，不做交叉校验
+        vals = [m["cap"] + m["pre"] + m["post"] for f in frames if (m := f["obj"].get("ms"))]
+        return (float(np.median(vals)), False) if vals else (None, False)
+    if "sim-replay" in devs:
         return None, False
     vals = [m["cap"] + m["pre"] + m["post"] for f in frames if (m := f["obj"].get("ms"))]
     if not vals or not frames:
