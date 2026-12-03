@@ -1,0 +1,7 @@
+# E4/E3 共用 person-300 基准（COCO val2017 前 300 张含 person 的图，id 升序）
+path: D:/ShootLooker/data/visbench300
+train: images
+val: images
+names:
+  0: person
+kpt_shape: [17, 3]

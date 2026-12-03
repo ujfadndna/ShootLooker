@@ -13,3 +13,5 @@ __pycache__/
 data/coco_cache/
 data/visbench300/images/
 vitis_hls.log
+data/visbench300/labels.cache
+data/visbench300/*.cache
