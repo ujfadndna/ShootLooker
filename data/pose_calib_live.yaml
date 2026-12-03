@@ -1,0 +1,6 @@
+path: data/calib_live
+train: images
+val: images
+test: images
+nc: 1
+names: [person]
