@@ -6,7 +6,9 @@
 // 协议与 host/protocol.py、host/pose_view.py 互指。
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <cerrno>
 #include <unistd.h>
 
 #include <atomic>
@@ -64,7 +66,9 @@ void yuyv_to_rgb320(const uint8_t* yuyv, int src_w, int src_h, std::vector<uint8
         uint8_t* dst = out.data() + ((size_t)(y_top + oy) * 320) * 3;
         for (int ox = 0; ox < 320; ++ox) {
             const int sx = 2 * ox;
-            size_t pair = ((size_t)sy * src_w + (sx & ~1)) * 2;
+            // E8 根因修复：row 已指向源行 sy 起点，U/V 必须用行内偏移；旧代码把全图偏移 pair
+            // 叠加在 row 上 → 色度从错误行采样（亮度对、色度乱）→ 检测框正常但关键点头崩塌。
+            size_t pair = ((size_t)sx & ~1) * 2;
             uint8_t y = row[(size_t)sx * 2];
             int u = row[pair + 1] - 128;
             int v = row[pair + 3] - 128;
@@ -189,7 +193,18 @@ int main(int argc, char** argv) {
     while (running) {
         int c = accept(srv, nullptr, nullptr);
         if (c < 0) continue;
+        {   // E8 修复：2s 发送超时 + 无延迟——死客户端不再卡死服务循环（卡 accept 尾单）
+            struct timeval tv{2, 0};
+            setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+            int nd = 1;
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
+        }
         while (true) {
+            {   // 客户端断开检测（FIN 或 RST 即退出本连接，回到 accept 服务下一个）
+                char pk;
+                ssize_t n = recv(c, &pk, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) break;
+            }
             Live snapshot;
             { std::lock_guard<std::mutex> lk(live.mu);
               if (!live.has) { usleep(50 * 1000); continue; }
