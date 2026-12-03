@@ -13,7 +13,7 @@
 | 门5a driver 逐层 | FAIL（仪器口径） | 仅 4 层全量失配（layer 6/9/10/11），整网正确 → driver 调用/比对与 tb、pl_full 不一致，待定位 | `build/e7b_gate5_run.log` CSV |
 | 门6 速度 | **FAIL** | 整帧 371.9 ms（门 ≤240）：conv 165.4（合规）+ glue 141.8（concat 112 ms float requant）+ tail 50.7 | `e7b_gate5_gate6.json`、GLUE_BY_KIND 日志 |
 | 门7/8 域内+实时 | 未判 | 需室内自采域评测与 pose_live 实机（工具已就绪） | `docs/skeleton_bench.md` §4–5 |
-| 门9 投篮指标 | **9-S PASS（sim-replay，带边界）**；**9-0 PASS**（8关节 1.00/落框 1.00，阴性对照 FAIL）；**9b 仪器口径 PASS**（pairwise 膝2.1/髋1.9/肘2.3/肩2.3/倾1.3/降0.014 ≤ σ_target）+保持口径 FAIL(scale)（人体慢漂移主导）；**9c PASS**（侧身深浅蹲：膝 Δ26.9≥6.2、髋 Δ16.7≥5.6、肘 Δ19.4≥6.9、肩 Δ35.2≥6.9；髋降/躯干倾未判有因）；**9d 未判** | `out/gate90_fresh2.jsonl`、`out/hold_*_side*.jsonl`、`build/instrument/gate9_precond.json`、`gate9b_hold.json`、`gate9c_squat.json`、`docs/shot_metrics.md` §6–7b |
+| 门9 投篮指标 | **9-S PASS（sim-replay，带边界）**；**9-0 PASS**（8关节 1.00/落框 1.00，阴性对照 FAIL）；**9b 仪器口径 PASS**（pairwise 膝2.1/髋1.9/肘2.3/肩2.3/倾1.3/降0.014 ≤ σ_target）+保持口径 FAIL(scale)（人体慢漂移主导）；**9c PASS**（侧身深浅蹲：膝 Δ26.9≥6.2、髋 Δ16.7≥5.6、肘 Δ19.4≥6.9、肩 Δ35.2≥6.9；髋降/躯干倾未判有因）；**9-P PASS（带边界，SPL 公开动捕 582 球）**：参考带建立（肘角举球点 78.8° 与文献吻合）、每人一致性基准（最佳膝 SD 2.2°）、2.7fps 干跑检出 84%（拨投式结构性检不出）；**9d 未判**（无篮筐；9-P 公开素材路线：参考带/一致性/干跑已建立，NBA 广播素材经 9-P6 实测**不能替代 9d**——场景契约不匹配，详见 docs/shot_metrics.md §7c–7d） | `out/gate90_fresh2.jsonl`、`out/hold_*_side*.jsonl`、`out/spl/`、`data/spl-open-data/`（gitignored）、`build/instrument/gate9_precond.json`、`gate9b_hold.json`、`gate9c_squat.json`、`gate9P_eval.json`、`docs/shot_metrics.md` §6–7c |
 
 ## 已定位待执行的修复（E9 尾单）
 
