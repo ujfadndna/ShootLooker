@@ -143,7 +143,7 @@ int main(int argc, char** argv) {
             clock_gettime(CLOCK_MONOTONIC, &ts);
             double t_post = ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 
-            char buf[64];
+            char buf[256];   // E8 修复：ms 对象 7 字段 ~110B、尾段 dev/pose/w/h ~105B，64B 会被 snprintf 截断出非法 JSON
             std::string json = "{\"boxes\":[";
             for (size_t i = 0; i < dets.size(); ++i) {
                 const iryl::Det& d = dets[i];
