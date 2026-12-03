@@ -5,7 +5,9 @@
 协议见 host/protocol.py，板端见 deploy/zynq/pose_live.cpp：
   每个节拍收 IRYR(JSON) + IRYF(320×320 RGB 原始帧，相机实时模式跟在 IRYR 后)。
   JSON.boxes 每框 6+51 数 = [x1,y1,x2,y2,conf,cls, k0x,k0y,k0v, ... k16x,k16y,k16v]，
-  坐标一律 320 letterbox 系，框是角点格式（非 xywh），框高 = y2-y1。
+  坐标一律**源图 640×480 系**（板端 decode 已做 letterbox 逆变换；12-03 实锤修正，
+  旧注释误写 320 letterbox 系），框是角点格式（非 xywh）。
+  画布 640×640 = 内容 640×480 居中：x 1:1、y +80（与 scripts/render_skeleton.py 同映射）。
 用法:
   python host/pose_view.py [--host 192.168.1.100] [--port 5000] [--no-frame]
                            [--record | --save out/pose_view_capture.avi] [--save-jsonl out/seq.jsonl]
@@ -35,7 +37,8 @@ WIN = "ShootLooker pose"
 RECONNECT_SEC = 3.0        # 断线重连间隔
 RECV_TIMEOUT = 5.0         # 单次 recv 阻塞上限（板端 ~8Hz 推送，超时即链路静默）
 KPT_V_TH = 0.5             # 关键点可见度门：v>0.5 才画点 / 参与连边
-H_FULL, H_TORSO = 96, 32   # 身高门（320 系框高 y2-y1）：≥96 全骨架 / 32–96 躯干+四肢主干 / <32 只画框
+H_FULL, H_TORSO = 192, 64  # 身高门（源图 640×480 系框高 y2-y1；320 系门 96/32 × 2）：
+                           # ≥192 全骨架 / 64–192 躯干+四肢主干 / <64 只画框
 RECORD_FPS = 8.0           # 录像帧率：板端 usleep(120ms) ≈ 8Hz 下发（pose_live.cpp）
 
 # COCO-17：0鼻 1/2左右眼 3/4左右耳 5/6左右肩 7/8左右肘 9/10左右腕 11/12左右髋 13/14左右膝 15/16左右踝
@@ -72,11 +75,14 @@ def put_label(img, text, org, color):
 
 
 def draw_person(img, p, color, idx):
-    """一个人：框 + 按框高分层的骨架。320 系坐标 ×SCALE 后直接画在放大画布上。"""
-    def s(v):
-        return int(round(v * SCALE))
+    """一个人：框 + 按框高分层的骨架。源 640×480 坐标 → 640×640 画布（x 1:1、y +80）。"""
+    def sx(v):
+        return int(round(v))
 
-    x1, y1, x2, y2 = s(p["x1"]), s(p["y1"]), s(p["x2"]), s(p["y2"])
+    def sy(v):
+        return int(round(v)) + 80
+
+    x1, y1, x2, y2 = sx(p["x1"]), sy(p["y1"]), sx(p["x2"]), sy(p["y2"])
     cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
     put_label(img, f"P{idx} {p['conf']:.2f}", (x1 + 2, max(14, y1 - 6)), color)
     box_h = p["y2"] - p["y1"]
@@ -89,12 +95,12 @@ def draw_person(img, p, color, idx):
             continue
         ka, kb = kpts[a], kpts[b]
         if ka[2] > KPT_V_TH and kb[2] > KPT_V_TH:  # 边两端点都要 v>0.5 才画
-            cv2.line(img, (s(ka[0]), s(ka[1])), (s(kb[0]), s(kb[1])), color, 2, cv2.LINE_AA)
+            cv2.line(img, (sx(ka[0]), sy(ka[1])), (sx(kb[0]), sy(kb[1])), color, 2, cv2.LINE_AA)
     dot_from = 0 if max_tier == 2 else 5  # 中框档：五官点不画，只留躯干/四肢关节
     for k in range(dot_from, 17):
         x, y, v = kpts[k]
         if v > KPT_V_TH:
-            cv2.circle(img, (s(x), s(y)), 3, color, -1, cv2.LINE_AA)
+            cv2.circle(img, (sx(x), sy(y)), 3, color, -1, cv2.LINE_AA)
 
 
 def draw_compass(img, persons):
@@ -109,8 +115,11 @@ def draw_compass(img, persons):
         (tw, th), _ = cv2.getTextSize(lab, FONT, 0.5, 1)
         put_label(img, lab, (px - tw // 2, py + th // 2), (0, 0, 255) if lab == "N" else (200, 200, 200))
 
-    def s(v):
-        return int(round(v * SCALE))
+    def sx(v):
+        return int(round(v))
+
+    def sy(v):
+        return int(round(v)) + 80
 
     cand = None
     for p in persons:
@@ -122,8 +131,8 @@ def draw_compass(img, persons):
         put_label(img, "NO SIG", (cx - R - 6, cy + R + 26), (160, 160, 160))
         return
     k = cand["kpts"]
-    hx, hy = s(k[0][0]), s(k[0][1])                          # 鼻（头）
-    bxx, bxy = s((k[11][0] + k[12][0]) / 2), s((k[11][1] + k[12][1]) / 2)  # 双髋中点
+    hx, hy = sx(k[0][0]), sy(k[0][1])                          # 鼻（头）
+    bxx, bxy = sx((k[11][0] + k[12][0]) / 2), sy((k[11][1] + k[12][1]) / 2)  # 双髋中点
     vx, vy = hx - bxx, hy - bxy
     if abs(vx) + abs(vy) < 3:
         put_label(img, "HEAD --", (cx - R - 6, cy + R + 26), (160, 160, 160))
@@ -166,16 +175,17 @@ def _kpts(pairs, v):
 
 
 def demo_json():
-    """三人假包：大框(全骨架)/中框(躯干+四肢主干)/小框(只画框)，覆盖三档身高门。字段名与 pose_live.cpp 一致。"""
-    big = [60, 20, 160, 220, 0.91, 0] + _kpts(
-        [(105, 40), (97, 36), (113, 36), (92, 40), (118, 40),
-         (85, 62), (125, 62), (72, 95), (138, 95), (66, 126), (144, 126),
-         (90, 130), (120, 130), (88, 172), (122, 172), (86, 212), (124, 212)], 0.92)
-    mid = [190, 120, 240, 200, 0.74, 0] + _kpts(
-        [(215, 126), (211, 124), (219, 124), (208, 126), (222, 126),
-         (198, 138), (232, 138), (194, 158), (236, 158), (192, 178), (238, 178),
-         (206, 162), (224, 162), (204, 182), (226, 182), (202, 196), (228, 196)], 0.70)
-    small = [250, 60, 278, 86, 0.55, 0] + [0.0] * 51
+    """三人假包：大框(全骨架)/中框(躯干+四肢主干)/小框(只画框)，覆盖三档身高门。
+    坐标口径与板端一致 = 源图 640×480 系（假 kpt 由 320 系模板 ×2 放大）。字段名与 pose_live.cpp 一致。"""
+    big = [120, 40, 320, 440, 0.91, 0] + _kpts(
+        [(210, 80), (194, 72), (226, 72), (184, 80), (236, 80),
+         (170, 124), (250, 124), (144, 190), (276, 190), (132, 252), (288, 252),
+         (180, 260), (240, 260), (176, 344), (244, 344), (172, 424), (248, 424)], 0.92)
+    mid = [380, 240, 480, 400, 0.74, 0] + _kpts(
+        [(430, 252), (422, 248), (438, 248), (416, 252), (444, 252),
+         (396, 276), (464, 276), (388, 316), (472, 316), (384, 356), (476, 356),
+         (412, 324), (448, 324), (408, 364), (452, 364), (404, 392), (456, 392)], 0.70)
+    small = [500, 120, 556, 172, 0.55, 0] + [0.0] * 51
     return {
         "boxes": [big, mid, small],
         "ms": {"cap": 1.2, "pre": 18.4, "infer": 0.0, "post": 2.2, "conv": 12.5, "glue": 3.2, "tail": 2.7},
@@ -230,9 +240,12 @@ def run_demo(headless):
 class PoseView:
     """连板端 pose_live：收 IRYR+IRYF、渲染、录像；断线 3 s 重连。"""
 
-    def __init__(self, host, port, no_frame=False, save="", save_jsonl="", auto_record=False):
+    def __init__(self, host, port, no_frame=False, save="", save_jsonl="", auto_record=False, save_frames=""):
         self.host, self.port = host, port
         self.no_frame = no_frame
+        self.save_frames = save_frames
+        if save_frames:
+            Path(save_frames).mkdir(parents=True, exist_ok=True)
         self.save = save          # 旧语义：固定路径、启动即录
         self.save_jsonl = save_jsonl
         self.jsonl = None
@@ -338,6 +351,8 @@ class PoseView:
                 continue
             self.frames += 1
             self.recv_ts.append(time.time())
+            if self.save_frames and frame and self.frames % 10 == 0:
+                Path(self.save_frames, f"f{self.frames:05d}.rgb").write_bytes(frame)  # 原始模型输入帧
             if self.jsonl:
                 self.jsonl.write(json.dumps(obj, ensure_ascii=False) + "\n")
             if self.rec_jsonl:
@@ -431,12 +446,13 @@ def main() -> int:
     ap.add_argument("--save", default="", help="录像路径（.avi→MJPG / 其他→mp4v），如 out/pose_view_capture.avi；启动即录")
     ap.add_argument("--record", action="store_true", help="启动即录，时间戳命名 out/rec_*.avi + 同名 .jsonl；运行中按 R 也可开关")
     ap.add_argument("--save-jsonl", default="", help="逐帧 IRYR JSON 落盘（scripts/pose_temporal.py 的输入），如 out/seq.jsonl")
+    ap.add_argument("--save-frames", default="", help="把板端送进模型的原始 IRYF 帧(320×320 RGB)落盘到目录（每 10 帧 1 帧，诊断用）")
     ap.add_argument("--demo", action="store_true", help="不连网，用内置假数据验证画骨架")
     a = ap.parse_args()
     if a.demo:
         return run_demo(headless=bool(os.environ.get("POSE_VIEW_HEADLESS")))
     return PoseView(a.host, a.port, no_frame=a.no_frame, save=a.save, save_jsonl=a.save_jsonl,
-                   auto_record=a.record).run()
+                   auto_record=a.record, save_frames=a.save_frames).run()
 
 
 if __name__ == "__main__":

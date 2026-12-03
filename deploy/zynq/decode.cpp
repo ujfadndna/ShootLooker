@@ -53,7 +53,7 @@ std::vector<Det> decode(const float* data, int channels, int count,
     if (nc < 0) nc = channels - 4 - 3 * nk;
 
     std::vector<float> x1, y1, x2, y2, sc;
-    std::vector<int> cl;
+    std::vector<int> cl, aidx;
     x1.reserve(count / 16);
     for (int i = 0; i < count; ++i) {
         int best_c = -1;
@@ -71,6 +71,7 @@ std::vector<Det> decode(const float* data, int channels, int count,
         y2.push_back(cy + h / 2);
         sc.push_back(best_s);
         cl.push_back(best_c);
+        aidx.push_back(i);   // 候选在原始 2100 anchor 数组里的列号；kpt 行必须用它索引（与 decode_pose_tracked 的 anchors=np.nonzero 同语义）
     }
 
     std::vector<int> keep = nms(x1, y1, x2, y2, sc, iou_thr);
@@ -85,6 +86,7 @@ std::vector<Det> decode(const float* data, int channels, int count,
     out.reserve(keep.size());
     const int kbase = 4 + nc;   // 姿态模式关键点行起点；nk=0 时无关键点行
     for (int i : keep) {
+        const int a = aidx[i];   // 原始 anchor 列号：kpt 行按它读（曾误用过滤数组下标 i → 关键点全崩、框正常）
         Det d;
         d.x1 = (x1[i] - padw) / r;
         d.y1 = (y1[i] - padh) / r;
@@ -94,9 +96,9 @@ std::vector<Det> decode(const float* data, int channels, int count,
         d.cls = cl[i];
         for (int k = 0; k < 17; ++k) {
             if (nk > 0 && k < nk) {
-                d.kpt[k][0] = (row(kbase + 3 * k)[i] - padw) / r;
-                d.kpt[k][1] = (row(kbase + 3 * k + 1)[i] - padh) / r;
-                d.kpt[k][2] = row(kbase + 3 * k + 2)[i];
+                d.kpt[k][0] = (row(kbase + 3 * k)[a] - padw) / r;
+                d.kpt[k][1] = (row(kbase + 3 * k + 1)[a] - padh) / r;
+                d.kpt[k][2] = row(kbase + 3 * k + 2)[a];
             } else {
                 d.kpt[k][0] = d.kpt[k][1] = d.kpt[k][2] = 0.f;
             }
