@@ -10,3 +10,6 @@ export/*.npz
 __pycache__/
 *.pyc
 .pytest_cache/
+data/coco_cache/
+data/visbench300/images/
+vitis_hls.log

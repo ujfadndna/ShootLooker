@@ -70,3 +70,15 @@
 - `vivado_list_sessions` 里的既有会话都是 proxy-only（`webserver_url` 为空），`vivado_connect` 强制要求 webserver URL，用不了。直接 `vivado_status` / `vivado_execute` 带 `session_id`（走 proxy）。
 - 这些会话属于 `D:/Yolo_Red`，里面开着它的工程：只借用硬件管理器，不要动工程，不要 `vivado_stop`。
 - 2020.2 没有 `current_hw_targets` 命令，用 `get_hw_targets`。
+
+## 7. ARM 侧实测数字（2026-12-03，E6）
+
+| 项 | 数字 | 口径 / 出处 |
+|---|---|---|
+| YUYV 640×480 → RGB320 letterbox | best 4.225 / avg 4.280 ms | `deploy/zynq/bench_letterbox.cpp`（标量），板上 100 次 |
+| NEON int8 卷积（逐像素朴素） | 0.05–0.06 GMAC/s | `deploy/zynq/bench_conv.cpp` 三形状 best，板上 |
+| NEON int8 卷积（同形状优化单层，缓存友好） | ≈2.7 GMAC/s（21 ms / P=6400） | `D:/Yolo_Red/build/conv_board_result.log` |
+| fp32 ncnn 检测整帧 | 1.34 s | `D:/Yolo_Red/docs/full_pl_report.md`（100 MHz 时代） |
+
+注意：曾流传"ARM int8 ≈0.28 GMAC/s"，本仓库查无出处；**引用 ARM 吞吐必须带实现口径**（朴素逐像素 / 优化单层 / 整网）。
+另：引擎整帧耗时与 arena 映射方式无关（uio/wc/cache 三态胶水耗时不变，`pl_full.cpp` C6 注释）——胶水是算力瓶颈不是访存瓶颈。

@@ -106,7 +106,8 @@ def cmd_models(a):
             ("YOLOv8n 检测 [校准]", DetectionModel, "yolov8n.yaml", 320, "板测 149.0 ms"),
             ("YOLOv8n-pose [校准]", PoseModel, "yolov8n-pose.yaml", 320, "参考预测 160.6 ms"),
             ("YOLOv8n-pose", PoseModel, "yolov8n-pose.yaml", 256, ""), ("YOLOv8n-pose", PoseModel, "yolov8n-pose.yaml", 192, ""),
-            ("YOLO11n-pose", PoseModel, "yolo11n-pose.yaml", 320, ""), ("YOLO11n-pose", PoseModel, "yolo11n-pose.yaml", 256, "")):
+            ("YOLO11n-pose", PoseModel, "yolo11n-pose.yaml", 320, ""), ("YOLO11n-pose", PoseModel, "yolo11n-pose.yaml", 256, ""),
+            ("YOLO26n-pose", PoseModel, "yolo26n-pose.yaml", 320, ""), ("YOLO26n-pose", PoseModel, "yolo26n-pose.yaml", 256, "")):
         net = cls(yml, nc=1, verbose=False).eval()
         add(name, (size, size), net, lambda: net(torch.zeros(1, 3, size, size)), note)
         del net

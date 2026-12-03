@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""可见光骨架实时上位机（工程项 E8）：连板端 `pose_live`（TCP :5000），画 COCO-17 骨架。
+
+协议见 host/protocol.py，板端见 deploy/zynq/pose_live.cpp：
+  每个节拍收 IRYR(JSON) + IRYF(320×320 RGB 原始帧，相机实时模式跟在 IRYR 后)。
+  JSON.boxes 每框 6+51 数 = [x1,y1,x2,y2,conf,cls, k0x,k0y,k0v, ... k16x,k16y,k16v]，
+  坐标一律 320 letterbox 系，框是角点格式（非 xywh），框高 = y2-y1。
+用法:
+  python host/pose_view.py [--host 192.168.1.100] [--port 5000] [--no-frame] [--save out/pose_view_capture.avi]
+  python host/pose_view.py --demo          # 不连网：内置假 JSON + 渐变假帧，验证画骨架
+交互: q / ESC 退出；断线每 3 s 自动重连；Ctrl+C 干净退出。
+无头自检: POSE_VIEW_HEADLESS=1 python host/pose_view.py --demo   # 跳过 imshow，只写 out/pose_view_demo.png
+"""
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import protocol  # noqa: E402
+
+IMG = 320                  # 板端出框与本程序所有坐标的画布尺寸
+SCALE = 2                  # 显示/录像放大倍数
+WIN = "ShootLooker pose"
+RECONNECT_SEC = 3.0        # 断线重连间隔
+RECV_TIMEOUT = 5.0         # 单次 recv 阻塞上限（板端 ~8Hz 推送，超时即链路静默）
+KPT_V_TH = 0.5             # 关键点可见度门：v>0.5 才画点 / 参与连边
+H_FULL, H_TORSO = 96, 32   # 身高门（320 系框高 y2-y1）：≥96 全骨架 / 32–96 躯干+四肢主干 / <32 只画框
+RECORD_FPS = 8.0           # 录像帧率：板端 usleep(120ms) ≈ 8Hz 下发（pose_live.cpp）
+
+# COCO-17：0鼻 1/2左右眼 3/4左右耳 5/6左右肩 7/8左右肘 9/10左右腕 11/12左右髋 13/14左右膝 15/16左右踝
+# 19 条边（YOLO-pose 标准），层级：0=躯干框 1=四肢主干 2=头颈（鼻→双眼→双耳→肩颈近似）
+EDGES = [
+    (5, 6, 0), (11, 12, 0), (5, 11, 0), (6, 12, 0),         # 躯干框（双肩-双髋）
+    (5, 7, 1), (7, 9, 1), (6, 8, 1), (8, 10, 1),            # 双臂
+    (11, 13, 1), (13, 15, 1), (12, 14, 1), (14, 16, 1),     # 双腿
+    (1, 2, 2), (0, 1, 2), (0, 2, 2), (1, 3, 2), (2, 4, 2),  # 头部（鼻→双眼→双耳）
+    (3, 5, 2), (4, 6, 2),                                   # 耳→肩（颈的近似）
+]
+PALETTE = [  # 多人配色（BGR），按框序号取
+    (0, 255, 0), (0, 170, 255), (60, 60, 255), (0, 255, 255),
+    (255, 0, 255), (255, 255, 0), (0, 120, 255), (180, 255, 180),
+]
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+
+def parse_person(box):
+    """boxes 里的一框 → dict(x1/y1/x2/y2/conf/kpts)；6+51 数不全则丢弃（协议容错）。"""
+    if not isinstance(box, (list, tuple)) or len(box) < 6 + 17 * 3:
+        return None
+    return {
+        "x1": float(box[0]), "y1": float(box[1]), "x2": float(box[2]), "y2": float(box[3]),
+        "conf": float(box[4]),
+        "kpts": [[float(box[6 + 3 * k]), float(box[7 + 3 * k]), float(box[8 + 3 * k])] for k in range(17)],
+    }
+
+
+def put_label(img, text, org, color):
+    """带黑描边的 ASCII 叠字（cv2.putText 出不了中文，叠加信息全用英文）。"""
+    cv2.putText(img, text, (org[0] + 1, org[1] + 1), FONT, 0.55, (0, 0, 0), 2, cv2.LINE_AA)
+    cv2.putText(img, text, org, FONT, 0.55, color, 1, cv2.LINE_AA)
+
+
+def draw_person(img, p, color, idx):
+    """一个人：框 + 按框高分层的骨架。320 系坐标 ×SCALE 后直接画在放大画布上。"""
+    def s(v):
+        return int(round(v * SCALE))
+
+    x1, y1, x2, y2 = s(p["x1"]), s(p["y1"]), s(p["x2"]), s(p["y2"])
+    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+    put_label(img, f"P{idx} {p['conf']:.2f}", (x1 + 2, max(14, y1 - 6)), color)
+    box_h = p["y2"] - p["y1"]
+    if box_h < H_TORSO:
+        return  # 太小：只画框
+    max_tier = 2 if box_h >= H_FULL else 1
+    kpts = p["kpts"]
+    for a, b, tier in EDGES:
+        if tier > max_tier:
+            continue
+        ka, kb = kpts[a], kpts[b]
+        if ka[2] > KPT_V_TH and kb[2] > KPT_V_TH:  # 边两端点都要 v>0.5 才画
+            cv2.line(img, (s(ka[0]), s(ka[1])), (s(kb[0]), s(kb[1])), color, 2, cv2.LINE_AA)
+    dot_from = 0 if max_tier == 2 else 5  # 中框档：五官点不画，只留躯干/四肢关节
+    for k in range(dot_from, 17):
+        x, y, v = kpts[k]
+        if v > KPT_V_TH:
+            cv2.circle(img, (s(x), s(y)), 3, color, -1, cv2.LINE_AA)
+
+
+def render(obj, frame_bytes, frames, fps, e2e_ms):
+    """IRYR + IRYF → BGR 画布（640×640）：帧/黑底 + 骨架 + 左上节奏 + 右下帧号。"""
+    if frame_bytes and len(frame_bytes) == IMG * IMG * 3:
+        rgb = np.frombuffer(frame_bytes, np.uint8).reshape(IMG, IMG, 3)
+        canvas = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    else:
+        canvas = np.zeros((IMG, IMG, 3), np.uint8)  # --no-frame / 帧缺失：黑底画骨架
+    canvas = cv2.resize(canvas, (IMG * SCALE, IMG * SCALE), interpolation=cv2.INTER_NEAREST)
+    for i, box in enumerate(obj.get("boxes", [])):
+        p = parse_person(box)
+        if p:
+            draw_person(canvas, p, PALETTE[i % len(PALETTE)], i)
+    fps_txt = f"{fps:.1f}" if fps else "--"
+    put_label(canvas, f"recv {fps_txt} FPS | e2e {e2e_ms:.0f} ms", (8, 22), (0, 255, 0))
+    num = f"#{frames}"
+    (tw, _), _ = cv2.getTextSize(num, FONT, 0.55, 1)
+    put_label(canvas, num, (canvas.shape[1] - tw - 10, canvas.shape[0] - 10), (0, 255, 0))
+    return canvas
+
+
+# ---------------- demo：不连网的假数据 ----------------
+
+def _kpts(pairs, v):
+    """[(x,y),...] → 线上口径的 51 数（x,y,v ×17）。"""
+    flat = []
+    for x, y in pairs:
+        flat += [x, y, v]
+    return flat
+
+
+def demo_json():
+    """三人假包：大框(全骨架)/中框(躯干+四肢主干)/小框(只画框)，覆盖三档身高门。字段名与 pose_live.cpp 一致。"""
+    big = [60, 20, 160, 220, 0.91, 0] + _kpts(
+        [(105, 40), (97, 36), (113, 36), (92, 40), (118, 40),
+         (85, 62), (125, 62), (72, 95), (138, 95), (66, 126), (144, 126),
+         (90, 130), (120, 130), (88, 172), (122, 172), (86, 212), (124, 212)], 0.92)
+    mid = [190, 120, 240, 200, 0.74, 0] + _kpts(
+        [(215, 126), (211, 124), (219, 124), (208, 126), (222, 126),
+         (198, 138), (232, 138), (194, 158), (236, 158), (192, 178), (238, 178),
+         (206, 162), (224, 162), (204, 182), (226, 182), (202, 196), (228, 196)], 0.70)
+    small = [250, 60, 278, 86, 0.55, 0] + [0.0] * 51
+    return {
+        "boxes": [big, mid, small],
+        "ms": {"cap": 1.2, "pre": 18.4, "infer": 0.0, "post": 2.2, "conv": 12.5, "glue": 3.2, "tail": 2.7},
+        "dev": "shootlooker-demo", "pose": True, "conf": 0.25, "iou": 0.45,
+        "w": IMG, "h": IMG, "src_w": 640, "src_h": 480, "cam_ok": True,
+    }
+
+
+def demo_frame_bytes():
+    """渐变假帧：与板端 letterbox 同构（内容 320×240 居中，上下各 40 行填 114）。"""
+    yy, xx = np.mgrid[40:280, 0:320]
+    g = yy * 0.5 + xx * 0.35
+    content = np.stack([np.clip(g * 0.8 + 40, 0, 255),
+                        np.clip(240 - g * 0.5, 0, 255),
+                        np.clip(g * 0.45 + 90, 0, 255)], axis=-1).astype(np.uint8)
+    img = np.full((IMG, IMG, 3), 114, np.uint8)
+    img[40:280] = content
+    return img.tobytes()  # 线上口径是 RGB，这里构造即 RGB
+
+
+def run_demo(headless):
+    obj = demo_json()
+    ms = obj["ms"]
+    e2e = sum(float(ms.get(k, 0.0)) for k in ("cap", "pre", "infer", "post"))
+    canvas = render(obj, demo_frame_bytes(), frames=42, fps=8.0, e2e_ms=e2e)
+    Path("out").mkdir(parents=True, exist_ok=True)
+    png = Path("out") / "pose_view_demo.png"
+    if not cv2.imwrite(str(png), canvas):
+        print(f"PNG 写入失败: {png}")
+        return 1
+    print(f"DEMO_PNG {png} size={canvas.shape[1]}x{canvas.shape[0]}")
+    if headless:
+        print("HEADLESS 跳过 imshow")
+        return 0
+    try:
+        cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
+        cv2.imshow(WIN, canvas)
+    except cv2.error as e:
+        print(f"无显示环境，跳过窗口: {e}")
+        return 0
+    print("demo 窗口已打开，按 q/ESC 关闭")
+    while True:
+        key = cv2.waitKey(30) & 0xFF
+        if key in (ord("q"), 27) or cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+            break
+    cv2.destroyAllWindows()
+    return 0
+
+
+# ---------------- 实时模式：连板端 ----------------
+
+class PoseView:
+    """连板端 pose_live：收 IRYR+IRYF、渲染、录像；断线 3 s 重连。"""
+
+    def __init__(self, host, port, no_frame=False, save="", save_jsonl=""):
+        self.host, self.port = host, port
+        self.no_frame = no_frame
+        self.save = save
+        self.save_jsonl = save_jsonl
+        self.jsonl = None
+        if save_jsonl:
+            Path(save_jsonl).parent.mkdir(parents=True, exist_ok=True)
+            self.jsonl = open(save_jsonl, "a", encoding="utf-8")
+        self.sock = None
+        self.writer = None
+        self.frames = 0
+        self.recv_ts = deque(maxlen=32)  # 收包节奏（滑窗 FPS）
+
+    def connect(self):
+        self.sock = socket.create_connection((self.host, self.port), timeout=RECV_TIMEOUT)
+
+    def recv_one(self):
+        """IRYR 必收；IRYF 也必收（板端每拍都发，跳读会串流），--no-frame 时只是不拿去画。"""
+        obj = protocol.recv_response(self.sock)
+        frame = None
+        try:
+            frame = protocol.recv_frame(self.sock)
+        except protocol.ProtocolError:
+            pass  # 帧缺失不致命：黑底画骨架
+        return obj, frame
+
+    def fps(self):
+        ts = self.recv_ts
+        if len(ts) < 2 or ts[-1] - ts[0] <= 0:
+            return 0.0
+        return (len(ts) - 1) / (ts[-1] - ts[0])
+
+    def _record(self, canvas):
+        if not self.save:
+            return
+        if self.writer is None:
+            Path(self.save).parent.mkdir(parents=True, exist_ok=True)
+            fourcc = cv2.VideoWriter_fourcc(*("MJPG" if Path(self.save).suffix.lower() == ".avi" else "mp4v"))
+            self.writer = cv2.VideoWriter(self.save, fourcc, RECORD_FPS, (canvas.shape[1], canvas.shape[0]))
+            if not self.writer.isOpened():
+                print(f"VideoWriter 打开失败，放弃录像: {self.save}")
+                self.writer.release()
+                self.writer, self.save = None, ""
+                return
+            print(f"RECORDING {self.save} @{RECORD_FPS:.0f}fps")
+        self.writer.write(canvas)
+
+    def _quit_key(self, delay):
+        key = cv2.waitKey(delay) & 0xFF
+        return key in (ord("q"), 27) or cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1
+
+    def _serve(self):
+        """连接存活期的收包-渲染循环。返回 False 表示用户要退出。"""
+        while True:
+            try:
+                obj, frame = self.recv_one()
+            except socket.timeout:
+                if self._quit_key(30):  # 板端静默也让窗口保持响应
+                    return False
+                continue
+            self.frames += 1
+            self.recv_ts.append(time.time())
+            if self.jsonl:
+                self.jsonl.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            ms = obj.get("ms", {})
+            e2e = sum(float(ms.get(k, 0.0)) for k in ("cap", "pre", "infer", "post"))  # 板端整帧节奏
+            canvas = render(obj, None if self.no_frame else frame, self.frames, self.fps(), e2e)
+            self._record(canvas)
+            cv2.imshow(WIN, canvas)
+            if self._quit_key(1):
+                return False
+
+    def _nap(self):
+        """重连间隔；窗口若被关掉立刻返回要退出。"""
+        end = time.time() + RECONNECT_SEC
+        while time.time() < end:
+            if cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
+                return True
+            cv2.waitKey(50)
+        return False
+
+    def _close_sock(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _cleanup(self):
+        self._close_sock()
+        if self.writer is not None:
+            self.writer.release()
+            print(f"SAVED {self.save}")
+        if self.jsonl is not None:
+            self.jsonl.close()
+            print(f"SAVED {self.save_jsonl}")
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
+
+    def run(self):
+        print(f"CONNECTING {self.host}:{self.port} ...")
+        try:
+            try:
+                cv2.namedWindow(WIN, cv2.WINDOW_AUTOSIZE)
+            except cv2.error as e:
+                print(f"窗口创建失败（无显示环境？可跑 --demo）: {e}")
+                return 1
+            while True:
+                try:
+                    self.connect()
+                except OSError as e:
+                    print(f"CONNECT_FAIL {e} —— {RECONNECT_SEC:.0f}s 后重试（Ctrl+C 退出）")
+                    if self._nap():
+                        break
+                    continue
+                print(f"CONNECTED {self.host}:{self.port}")
+                try:
+                    if not self._serve():
+                        break
+                except (protocol.ProtocolError, OSError) as e:
+                    print(f"DISCONNECTED {e} —— {RECONNECT_SEC:.0f}s 后重连（Ctrl+C 退出）")
+                finally:
+                    self._close_sock()
+                    self.recv_ts.clear()
+                if self._nap():
+                    break
+        except KeyboardInterrupt:
+            print("\nCtrl+C，退出")
+        finally:
+            self._cleanup()
+        return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ShootLooker 可见光骨架实时查看器（连板端 pose_live）")
+    ap.add_argument("--host", default="192.168.1.100", help="板端 IP")
+    ap.add_argument("--port", type=int, default=protocol.DEFAULT_PORT)
+    ap.add_argument("--no-frame", action="store_true", help="不画 IRYF 帧，骨架画在黑底 320×320（仍收帧保持流同步）")
+    ap.add_argument("--save", default="", help="录像路径（.avi→MJPG / 其他→mp4v），如 out/pose_view_capture.avi")
+    ap.add_argument("--save-jsonl", default="", help="逐帧 IRYR JSON 落盘（scripts/pose_temporal.py 的输入），如 out/seq.jsonl")
+    ap.add_argument("--demo", action="store_true", help="不连网，用内置假数据验证画骨架")
+    a = ap.parse_args()
+    if a.demo:
+        return run_demo(headless=bool(os.environ.get("POSE_VIEW_HEADLESS")))
+    return PoseView(a.host, a.port, no_frame=a.no_frame, save=a.save, save_jsonl=a.save_jsonl).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
