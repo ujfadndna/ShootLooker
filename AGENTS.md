@@ -38,6 +38,7 @@
 | 骨架门状态 / 尺子 / 海选结论 | `docs/skeleton_bench.md` + `docs/proof/`（门 1–8 一览与遗留见 `docs/proof/2026-12-03-gates-index.md`） |
 | 板端 bench / 串口取证 | `deploy/zynq/bench_conv.cpp` `bench_letterbox.cpp`；串口被动监听 `python tools/serial_tail.py out/xxx.log`（告警行打印、全量落盘） |
 | 时序质量（抖动/Accel） | `scripts/pose_temporal.py`（输入 `pose_view --save-jsonl` 的逐帧记录） |
+| 投篮动作指标（门 9） | `scripts/shot_metrics.py`（check/hold/diff/report）+ `scripts/shot_replay.py`（已拍素材过 int8 模拟器重放）；采集 `scripts/shot_capture.py`；判据与门 `docs/shot_metrics.md` |
 
 ## 冲突优先级
 
