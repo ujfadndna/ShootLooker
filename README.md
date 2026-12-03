@@ -45,6 +45,8 @@ PC 依赖：Python 3.10 + `pyserial tftpy opencv-python numpy`，Windows OpenSSH
 | `tools/jtag/reset_system.tcl` | JTAG 系统复位（板子挂死时的远程恢复） |
 | `docs/board_env.md` | 板级环境事实，逐条带复核方式 |
 | `docs/camera_link_test.md` | 测试方法、判据、实测数据、事故记录 |
+| `docs/skeleton_bench.md` | 尺子与海选：量化门 1 指标、COCO300 基线、模型选型结论 |
+| `docs/proof/` | 每道门的证据链；门 1–8 一览见 `2026-12-03-gates-index.md` |
 | `out/` | 引导日志与测试产物，不入库 |
 
 ## 环境

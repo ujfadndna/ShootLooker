@@ -11,6 +11,7 @@
 - 板子 IP：rootfs 开机自带 `192.168.1.2`；`tools/boot_linux.py` 另加 `192.168.1.100`（ssh 工具默认连它）。PC 是 `192.168.1.4`。
 - 摄像头：`USU Camera 4K`（a000:b111，UVC 1.00，USB 2.0 高速）；采集口 `/dev/video0`（`/dev/video1` 是元数据口，不是图像）。
 - PC 依赖：Python 3.10 + pyserial + tftpy + opencv-python + numpy，Windows OpenSSH。
+- PC 工具链坑（12-03 实测）：Git Bash 下 `cmd /c` 的 `/c` 会被路径改写，要写 `cmd //c`；`bssh.py` 的远端绝对路径会被改写成本地盘路径，须加 `MSYS_NO_PATHCONV=1` 前缀；WSL 编译 native mock（test_pl_full_native）需 `-DPLFULL_NATIVE_MOCK -I accel -I /mnt/d/Xilinx/Vitis_HLS/2020.2/include`（pl_requant.h 依赖 ap_int.h）；长命令的编译退出码勿被 `| head` 之类管道掩盖。本机 HLS 装在 `D:\Xilinx\Vitis_HLS\2020.2`（与 Vivado/Vitis 并列）。
 
 ## 铁律
 
@@ -34,6 +35,9 @@
 | 板端 USB / IP / 工具现状 | `python tools\bssh.py --script tools\board\usb_probe.sh` |
 | 选采集模式、算带宽、定预处理 | 先看 `docs/camera_link_test.md` §实测数据的实测表 |
 | 要动 PL / 位流 / JTAG 下载 | 先读 `D:/Yolo_Red/AGENTS.md` 与其 `deploy/pl/`（同板同工具链；PS↔PL 桥使能顺序不可颠倒） |
+| 骨架门状态 / 尺子 / 海选结论 | `docs/skeleton_bench.md` + `docs/proof/`（门 1–8 一览与遗留见 `docs/proof/2026-12-03-gates-index.md`） |
+| 板端 bench / 串口取证 | `deploy/zynq/bench_conv.cpp` `bench_letterbox.cpp`；串口被动监听 `python tools/serial_tail.py out/xxx.log`（告警行打印、全量落盘） |
+| 时序质量（抖动/Accel） | `scripts/pose_temporal.py`（输入 `pose_view --save-jsonl` 的逐帧记录） |
 
 ## 冲突优先级
 
