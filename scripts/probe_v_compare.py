@@ -20,7 +20,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pl_int8_sim import PlSim, build_tail
 from pose_sim_eval import pose_tail_run
 
-yuyv = np.frombuffer(Path("build/probe.yuyv").read_bytes(), np.uint8)
+# 可用环境变量覆盖：PROBE_TABLE / PROBE_PARAMS / PROBE_ONNX / PROBE_IMG
+import os
+TABLE = os.environ.get("PROBE_TABLE", "export/pose_int8_layer_table.json")
+PARAMS = os.environ.get("PROBE_PARAMS", "export/pose_int8_params.npz")
+ONNX = os.environ.get("PROBE_ONNX", "assets/weights/yolov8n-pose.onnx")
+yuyv = np.frombuffer(Path(os.environ.get("PROBE_IMG", "build/probe.yuyv")).read_bytes(), np.uint8)
 SW, SH = 640, 480
 img = np.full((320, 320, 3), 114, np.uint8)
 content_h = min(320, SH // 2)
@@ -43,17 +48,17 @@ x = (img.transpose(2, 0, 1)[None] / 255.0).astype(np.float32)
 
 so = ort.SessionOptions()
 so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-ref = ort.InferenceSession("assets/weights/yolov8n-pose.onnx", so, providers=["CPUExecutionProvider"])
+ref = ort.InferenceSession(ONNX, so, providers=["CPUExecutionProvider"])
 raw_f = ref.run(["output0"], {ref.get_inputs()[0].name: x})[0][0]
 
-sim = PlSim("export/pose_int8_layer_table.json", "export/pose_int8_params.npz")
+sim = PlSim(TABLE, PARAMS)
 heads = sim.t["heads"]
 real = []
 for h in heads:
     t = h["tensor"].rsplit("#", 1)[0] if h["role"].startswith("kpt") else h["tensor"]
     if t not in real:
         real.append(t)
-tail = build_tail("assets/weights/yolov8n-pose.onnx", real, "build/pose_tail.onnx")
+tail = build_tail(ONNX, real, "build/pose_tail.onnx")
 sim.run(x)
 raw_q = pose_tail_run(tail, sim, heads)
 
