@@ -291,13 +291,13 @@ def cmd_diff(a, b, sd_json=DEFAULT_HOLD, out="build/instrument/gate9c_diff.json"
 
 # ---------------------------------------------------------------- report（门 9d 重测）
 def cmd_report(path, path2=None, out_dir=None, frames_dir=None, src_base=None,
-               fps_override=None, hoop_dir=1):
+               fps_override=None, hoop_dir=1, ext_window=5):
     stem = Path(path).stem
     out_dir = Path(out_dir) if out_dir else Path("build/shot_metrics") / stem
-    res = run_pipeline(path, fps_override=fps_override, hoop_dir=hoop_dir)
+    res = run_pipeline(path, fps_override=fps_override, hoop_dir=hoop_dir, ext_window=ext_window)
     session_doc = dict(summary=res["summary"], stats=res["stats"], per_shot=res["per_shot"])
     if path2:
-        res2 = run_pipeline(path2, fps_override=fps_override, hoop_dir=hoop_dir)
+        res2 = run_pipeline(path2, fps_override=fps_override, hoop_dir=hoop_dir, ext_window=ext_window)
         acc_a = [p for p in res["per_shot"] if p["accepted"]]
         acc_b = [p for p in res2["per_shot"] if p["accepted"]]
         agreement = {}
@@ -372,9 +372,11 @@ def main(argv=None):
     p.add_argument("--src-base", default=None)
     p.add_argument("--fps", type=float, default=None)
     p.add_argument("--hoop-dir", type=int, default=1, choices=(-1, 1))
+    p.add_argument("--ext-window", type=int, default=5, help="dip 后向后找伸展代理的帧窗（2.7fps 空手动作可加大）")
     p.set_defaults(fn=lambda a: cmd_report(a.jsonl, a.jsonl2, out_dir=a.out,
                                            frames_dir=a.frames_dir, src_base=a.src_base,
-                                           fps_override=a.fps, hoop_dir=a.hoop_dir))
+                                           fps_override=a.fps, hoop_dir=a.hoop_dir,
+                                           ext_window=a.ext_window))
 
     args = ap.parse_args(argv)
     try:
