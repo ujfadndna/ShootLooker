@@ -7,9 +7,10 @@
   JSON.boxes 每框 6+51 数 = [x1,y1,x2,y2,conf,cls, k0x,k0y,k0v, ... k16x,k16y,k16v]，
   坐标一律 320 letterbox 系，框是角点格式（非 xywh），框高 = y2-y1。
 用法:
-  python host/pose_view.py [--host 192.168.1.100] [--port 5000] [--no-frame] [--save out/pose_view_capture.avi]
+  python host/pose_view.py [--host 192.168.1.100] [--port 5000] [--no-frame]
+                           [--record | --save out/pose_view_capture.avi] [--save-jsonl out/seq.jsonl]
   python host/pose_view.py --demo          # 不连网：内置假 JSON + 渐变假帧，验证画骨架
-交互: q / ESC 退出；断线每 3 s 自动重连；Ctrl+C 干净退出。
+交互: q / ESC 退出；R 开/关录制（out/rec_时间戳.avi + 同名 .jsonl，pose_temporal.py 可直接吃）；断线每 3 s 自动重连；Ctrl+C 干净退出。
 无头自检: POSE_VIEW_HEADLESS=1 python host/pose_view.py --demo   # 跳过 imshow，只写 out/pose_view_demo.png
 """
 import argparse
@@ -229,19 +230,27 @@ def run_demo(headless):
 class PoseView:
     """连板端 pose_live：收 IRYR+IRYF、渲染、录像；断线 3 s 重连。"""
 
-    def __init__(self, host, port, no_frame=False, save="", save_jsonl=""):
+    def __init__(self, host, port, no_frame=False, save="", save_jsonl="", auto_record=False):
         self.host, self.port = host, port
         self.no_frame = no_frame
-        self.save = save
+        self.save = save          # 旧语义：固定路径、启动即录
         self.save_jsonl = save_jsonl
         self.jsonl = None
         if save_jsonl:
             Path(save_jsonl).parent.mkdir(parents=True, exist_ok=True)
             self.jsonl = open(save_jsonl, "a", encoding="utf-8")
+        # R 键录制会话状态（rec_*）：时间戳命名 avi + 同名 jsonl 成对开关
+        self.recording = False
+        self.rec_writer = None
+        self.rec_jsonl = None
+        self.rec_stem = ""
+        self.rec_t0 = 0.0
         self.sock = None
         self.writer = None
         self.frames = 0
         self.recv_ts = deque(maxlen=32)  # 收包节奏（滑窗 FPS）
+        if auto_record:
+            self._rec_open(time.strftime("out/rec_%Y%m%d-%H%M%S"))
 
     def connect(self):
         self.sock = socket.create_connection((self.host, self.port), timeout=RECV_TIMEOUT)
@@ -262,10 +271,46 @@ class PoseView:
             return 0.0
         return (len(ts) - 1) / (ts[-1] - ts[0])
 
+    def _rec_open(self, stem):
+        """开一段 R 键录制会话：stem.avi（MJPG）+ stem.jsonl（IRYR 逐帧）。"""
+        Path(stem).parent.mkdir(parents=True, exist_ok=True)
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        self.rec_writer = cv2.VideoWriter(stem + ".avi", fourcc, RECORD_FPS, (IMG * SCALE, IMG * SCALE))
+        if not self.rec_writer.isOpened():
+            print(f"VideoWriter 打开失败，放弃录像: {stem}.avi")
+            self.rec_writer = None
+            return False
+        self.rec_jsonl = open(stem + ".jsonl", "a", encoding="utf-8")
+        self.rec_stem = stem
+        self.rec_t0 = time.time()
+        self.recording = True
+        print(f"RECORDING {stem}.avi @{RECORD_FPS:.0f}fps（同名 .jsonl 同步）")
+        return True
+
+    def _rec_close(self):
+        if self.rec_writer is not None:
+            self.rec_writer.release()
+            print(f"SAVED {self.rec_stem}.avi")
+        if self.rec_jsonl is not None:
+            self.rec_jsonl.close()
+            print(f"SAVED {self.rec_stem}.jsonl")
+        self.rec_writer = None
+        self.rec_jsonl = None
+        self.recording = False
+
+    def _toggle_record(self):
+        if self.recording:
+            self._rec_close()
+        else:
+            self._rec_open(time.strftime("out/rec_%Y%m%d-%H%M%S"))
+
     def _record(self, canvas):
-        if not self.save:
+        """R 键会话写帧（rec_*）；兼容旧 --save 固定路径、启动即录。"""
+        if self.recording:
+            if self.rec_writer is not None:
+                self.rec_writer.write(canvas)
             return
-        if self.writer is None:
+        if self.writer is None and self.save:
             Path(self.save).parent.mkdir(parents=True, exist_ok=True)
             fourcc = cv2.VideoWriter_fourcc(*("MJPG" if Path(self.save).suffix.lower() == ".avi" else "mp4v"))
             self.writer = cv2.VideoWriter(self.save, fourcc, RECORD_FPS, (canvas.shape[1], canvas.shape[0]))
@@ -275,7 +320,8 @@ class PoseView:
                 self.writer, self.save = None, ""
                 return
             print(f"RECORDING {self.save} @{RECORD_FPS:.0f}fps")
-        self.writer.write(canvas)
+        if self.writer is not None:
+            self.writer.write(canvas)
 
     def _quit_key(self, delay):
         key = cv2.waitKey(delay) & 0xFF
@@ -294,13 +340,22 @@ class PoseView:
             self.recv_ts.append(time.time())
             if self.jsonl:
                 self.jsonl.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            if self.rec_jsonl:
+                self.rec_jsonl.write(json.dumps(obj, ensure_ascii=False) + "\n")
             ms = obj.get("ms", {})
             e2e = sum(float(ms.get(k, 0.0)) for k in ("cap", "pre", "infer", "post"))  # 板端整帧节奏
             canvas = render(obj, None if self.no_frame else frame, self.frames, self.fps(), e2e)
             self._record(canvas)
+            if self.recording:
+                dur = time.time() - self.rec_t0
+                cv2.circle(canvas, (24, 52), 7, (0, 0, 255), -1, cv2.LINE_AA)
+                put_label(canvas, f"REC {dur:.1f}s", (38, 58), (0, 0, 255))
             cv2.imshow(WIN, canvas)
-            if self._quit_key(1):
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27) or cv2.getWindowProperty(WIN, cv2.WND_PROP_VISIBLE) < 1:
                 return False
+            if key in (ord("r"), ord("R")):
+                self._toggle_record()
 
     def _nap(self):
         """重连间隔；窗口若被关掉立刻返回要退出。"""
@@ -321,6 +376,8 @@ class PoseView:
 
     def _cleanup(self):
         self._close_sock()
+        if self.recording or self.rec_writer is not None:
+            self._rec_close()
         if self.writer is not None:
             self.writer.release()
             print(f"SAVED {self.save}")
@@ -371,13 +428,15 @@ def main() -> int:
     ap.add_argument("--host", default="192.168.1.100", help="板端 IP")
     ap.add_argument("--port", type=int, default=protocol.DEFAULT_PORT)
     ap.add_argument("--no-frame", action="store_true", help="不画 IRYF 帧，骨架画在黑底 320×320（仍收帧保持流同步）")
-    ap.add_argument("--save", default="", help="录像路径（.avi→MJPG / 其他→mp4v），如 out/pose_view_capture.avi")
+    ap.add_argument("--save", default="", help="录像路径（.avi→MJPG / 其他→mp4v），如 out/pose_view_capture.avi；启动即录")
+    ap.add_argument("--record", action="store_true", help="启动即录，时间戳命名 out/rec_*.avi + 同名 .jsonl；运行中按 R 也可开关")
     ap.add_argument("--save-jsonl", default="", help="逐帧 IRYR JSON 落盘（scripts/pose_temporal.py 的输入），如 out/seq.jsonl")
     ap.add_argument("--demo", action="store_true", help="不连网，用内置假数据验证画骨架")
     a = ap.parse_args()
     if a.demo:
         return run_demo(headless=bool(os.environ.get("POSE_VIEW_HEADLESS")))
-    return PoseView(a.host, a.port, no_frame=a.no_frame, save=a.save, save_jsonl=a.save_jsonl).run()
+    return PoseView(a.host, a.port, no_frame=a.no_frame, save=a.save, save_jsonl=a.save_jsonl,
+                   auto_record=a.record).run()
 
 
 if __name__ == "__main__":
