@@ -14,6 +14,7 @@
 """
 import argparse
 import json
+import math
 import os
 import socket
 import sys
@@ -95,6 +96,44 @@ def draw_person(img, p, color, idx):
             cv2.circle(img, (s(x), s(y)), 3, color, -1, cv2.LINE_AA)
 
 
+def draw_compass(img, persons):
+    """导航式方向指示器：罗盘(N/E/S/W) + 红针 = 最高置信人的"髋中点→鼻"头朝向。
+    摄像头转正（人正常站立）时红针指北；歪 90° 红针横躺——用于物理对准相机方向。"""
+    cx, cy, R = img.shape[1] - 86, 90, 38
+    cv2.circle(img, (cx, cy), R, (200, 200, 200), 2, cv2.LINE_AA)
+    cv2.line(img, (cx - R + 6, cy), (cx + R - 6, cy), (170, 170, 170), 1, cv2.LINE_AA)
+    cv2.line(img, (cx, cy - R + 6), (cx, cy + R - 6), (170, 170, 170), 1, cv2.LINE_AA)
+    for dx, dy, lab in ((0, -1, "N"), (1, 0, "E"), (0, 1, "S"), (-1, 0, "W")):
+        px, py = cx + int(dx * (R + 14)), cy + int(dy * (R + 14))
+        (tw, th), _ = cv2.getTextSize(lab, FONT, 0.5, 1)
+        put_label(img, lab, (px - tw // 2, py + th // 2), (0, 0, 255) if lab == "N" else (200, 200, 200))
+
+    def s(v):
+        return int(round(v * SCALE))
+
+    cand = None
+    for p in persons:
+        k = p["kpts"]
+        if k[0][2] > KPT_V_TH and k[11][2] > KPT_V_TH and k[12][2] > KPT_V_TH:
+            if cand is None or p["conf"] > cand["conf"]:
+                cand = p
+    if cand is None:
+        put_label(img, "NO SIG", (cx - R - 6, cy + R + 26), (160, 160, 160))
+        return
+    k = cand["kpts"]
+    hx, hy = s(k[0][0]), s(k[0][1])                          # 鼻（头）
+    bxx, bxy = s((k[11][0] + k[12][0]) / 2), s((k[11][1] + k[12][1]) / 2)  # 双髋中点
+    vx, vy = hx - bxx, hy - bxy
+    if abs(vx) + abs(vy) < 3:
+        put_label(img, "HEAD --", (cx - R - 6, cy + R + 26), (160, 160, 160))
+        return
+    ang = math.degrees(math.atan2(vx, -vy))                  # 0 = 画面上方(北)，顺时针为正
+    a = math.radians(ang)
+    ex, ey = cx + int(round(math.sin(a) * R * 0.85)), cy - int(round(math.cos(a) * R * 0.85))
+    cv2.arrowedLine(img, (cx, cy), (ex, ey), (0, 0, 255), 3, cv2.LINE_AA, 0, 0.3)
+    put_label(img, f"HEAD {ang:.0f}", (cx - R - 6, cy + R + 26), (0, 0, 255))
+
+
 def render(obj, frame_bytes, frames, fps, e2e_ms):
     """IRYR + IRYF → BGR 画布（640×640）：帧/黑底 + 骨架 + 左上节奏 + 右下帧号。"""
     if frame_bytes and len(frame_bytes) == IMG * IMG * 3:
@@ -103,10 +142,10 @@ def render(obj, frame_bytes, frames, fps, e2e_ms):
     else:
         canvas = np.zeros((IMG, IMG, 3), np.uint8)  # --no-frame / 帧缺失：黑底画骨架
     canvas = cv2.resize(canvas, (IMG * SCALE, IMG * SCALE), interpolation=cv2.INTER_NEAREST)
-    for i, box in enumerate(obj.get("boxes", [])):
-        p = parse_person(box)
-        if p:
-            draw_person(canvas, p, PALETTE[i % len(PALETTE)], i)
+    persons = [p for p in (parse_person(b) for b in obj.get("boxes", [])) if p]
+    for i, p in enumerate(persons):
+        draw_person(canvas, p, PALETTE[i % len(PALETTE)], i)
+    draw_compass(canvas, persons)
     fps_txt = f"{fps:.1f}" if fps else "--"
     put_label(canvas, f"recv {fps_txt} FPS | e2e {e2e_ms:.0f} ms", (8, 22), (0, 255, 0))
     num = f"#{frames}"
