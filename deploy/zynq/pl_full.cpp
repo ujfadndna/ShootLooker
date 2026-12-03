@@ -411,6 +411,13 @@ void PlFull::glue(const uint8_t* op) {
             int s = rd<int>(p), sc = rd<int>(p), off = rd<int>(p);
             float ss = rd<float>(p); int sz = rd<int>(p);
             const PlTensor& S = tens[s]; const uint8_t* ps = tp(s);
+            if (ss == O.scale && sz == O.zp) {          // 同量化域：requant 恒等 → 纯行拷贝（concat-share 路径）
+                for (int ch = 0; ch < sc; ch++)
+                    for (int r = 0; r < h; r++)
+                        memcpy(po + ((size_t)(off + ch) * h + r) * O.rs, ps + ((size_t)ch * S.h + r) * S.rs,
+                               (size_t)w);
+                continue;
+            }
 #if defined(__ARM_NEON__) || defined(__ARM_NEON)
             for (int ch = 0; ch < sc; ch++)
                 for (int r = 0; r < h; r++) {
@@ -701,8 +708,12 @@ void PlFull::tail(float* out0) {
 // 姿态尾部（v2 blob）：3 尺度 × (box 64ch DFL + cls 1ch + kpt_xy 34ch + kpt_v 17ch) → out0 [56×2100]。
 // 行序：0..3 框(cx,cy,w,h, letterbox px)、4 类 sigmoid、5..55 关键点 (x,y,v)×17。
 // 关键点：导出图里通道是 (x0,y0,v0,x1,...) 交错（我们已在导出时拆成 xy/v 两条卷积记录），
-// 解码 x = (2·sig(kx) + q)·stride、y = (2·sig(ky) + r)·stride（ultralytics head.py 的 anchor−0.5 与
-// make_anchors(+0.5) 相消），v = sig(kv)。头张量按 (role, scale) 取，绝不按位置猜。
+// 解码 x = (2·kx + q)·stride、y = (2·ky + r)·stride、v = sig(kv)。x/y 吃的是**原始 logit，不过
+// sigmoid**：导出 ONNX（build/pose_tail.onnx）kpt 分支是 Mul(2)→Add(格点)→Mul(stride)，只有 v
+// 通道挂了 Sigmoid（12-03 门 3 FAIL 根因：误加 sig 导致 x/y 系统性偏 2·(raw−sig(raw))·stride，
+// 最多 ~110 px）。同图里框路径 anchor 是格点+0.5（Constant_13），kpt 的格点是裸整数格点
+//（Constant_23），2·(raw−0.5)+(q+0.5) 已在导出器里合并成 2·raw+q，无 ±0.5 残项。
+// 头张量按 (role, scale) 取，绝不按位置猜。
 void PlFull::tail_pose(float* out0) {
     const int strides[3] = {8, 16, 32};
     const uint8_t* pb[3] = {0, 0, 0};
@@ -720,6 +731,27 @@ void PlFull::tail_pose(float* out0) {
         else if (h.role == 2) { pxy[h.scale] = tp(h.tid); XYt[h.scale] = &tens[h.tid]; }
         else if (h.role == 3) { pv[h.scale] = tp(h.tid); Vt[h.scale] = &tens[h.tid]; }
     }
+    // E9 tail 提速（位恒等）：box/xy/v 通道主序平面 → "每锚点连续"，消除逐字节跨步 gather 的 cache 代价。
+    // 320 输入下三尺度 ≤40×40，scratch 预留 48×48；若出现更大头（导出器不允许）退回原 gather（tsc=false）。
+    static uint8_t bxbt[3][48 * 48 * 64], xybt[3][48 * 48 * 34], vbt[3][48 * 48 * 17];
+    bool tsc = true;
+    for (int s = 0; s < 3 && tsc; s++) {
+        const PlTensor& B = *Bt[s]; const PlTensor& XY = *XYt[s]; const PlTensor& V = *Vt[s];
+        if (B.h > 48 || B.w > 48 || XY.h > 48 || XY.w > 48 || V.h > 48 || V.w > 48) tsc = false;
+    }
+    if (tsc)
+        for (int s = 0; s < 3; s++) {
+            const PlTensor& B = *Bt[s]; const PlTensor& XY = *XYt[s]; const PlTensor& V = *Vt[s];
+            for (int r = 0; r < B.h; r++)
+                for (int q = 0; q < B.w; q++) {
+                    uint8_t* db = bxbt[s] + ((size_t)r * B.w + q) * 64;
+                    uint8_t* dx = xybt[s] + ((size_t)r * B.w + q) * 34;
+                    uint8_t* dv = vbt[s] + ((size_t)r * B.w + q) * 17;
+                    for (int ch = 0; ch < 64; ch++) db[ch] = pb[s][(ch * B.h + r) * B.rs + q];
+                    for (int ch = 0; ch < 34; ch++) dx[ch] = pxy[s][(ch * XY.h + r) * XY.rs + q];
+                    for (int ch = 0; ch < 17; ch++) dv[ch] = pv[s][(ch * V.h + r) * V.rs + q];
+                }
+        }
     int anchor = 0;
     for (int s = 0; s < 3; s++) {
         const PlTensor& B = *Bt[s];
@@ -734,9 +766,13 @@ void PlFull::tail_pose(float* out0) {
                 const int32x4_t vzi = vdupq_n_s32(B.zp); const float32x4_t vs = vdupq_n_f32(B.scale);
                 const float32x4_t idx4 = {0.f, 1.f, 2.f, 3.f};
                 for (int d = 0; d < 4; d++) {
-                    int8_t tmp[16];
-                    for (int j = 0; j < 16; j++) tmp[j] = (int8_t)pb[s][((d * 16 + j) * h + r) * B.rs + q];
-                    int8x16_t v = vld1q_s8(tmp);
+                    int8x16_t v;
+                    if (tsc) v = vld1q_s8((const int8_t*)(bxbt[s] + ((size_t)r * w + q) * 64 + d * 16));
+                    else {
+                        int8_t tmp[16];
+                        for (int j = 0; j < 16; j++) tmp[j] = (int8_t)pb[s][((d * 16 + j) * h + r) * B.rs + q];
+                        v = vld1q_s8(tmp);
+                    }
                     int16x8_t w0 = vmovl_s8(vget_low_s8(v)), w1 = vmovl_s8(vget_high_s8(v));
                     float32x4_t f[4];
                     f[0] = vmulq_f32(vcvtq_f32_s32(vsubq_s32(vmovl_s16(vget_low_s16(w0)), vzi)), vs);
@@ -762,8 +798,9 @@ void PlFull::tail_pose(float* out0) {
                 for (int d = 0; d < 4; d++) {
                     float lg[16], mx = -1e30f;
                     for (int j = 0; j < 16; j++) {
-                        int idx = ((d * 16 + j) * h + r) * B.rs + q;
-                        lg[j] = ((int8_t)pb[s][idx] - B.zp) * B.scale;
+                        int idx = tsc ? (int)(((size_t)r * w + q) * 64 + d * 16 + j)
+                                      : ((d * 16 + j) * h + r) * B.rs + q;
+                        lg[j] = ((int8_t)(tsc ? bxbt[s][idx] : pb[s][idx]) - B.zp) * B.scale;
                         if (lg[j] > mx) mx = lg[j];
                     }
                     float sum = 0.f, acc = 0.f;
@@ -784,14 +821,17 @@ void PlFull::tail_pose(float* out0) {
                 float cl = ((int8_t)pc[s][ci] - C.zp) * C.scale;
                 out0[4 * 2100 + anchor] = 1.f / (1.f + expf(-cl));
                 for (int k = 0; k < 17; k++) {
-                    float kx = ((int8_t)pxy[s][((2 * k) * XY.h + r) * XY.rs + q] - XY.zp) * XY.scale;
-                    float ky = ((int8_t)pxy[s][((2 * k + 1) * XY.h + r) * XY.rs + q] - XY.zp) * XY.scale;
-                    float kv = ((int8_t)pv[s][(k * V.h + r) * V.rs + q] - V.zp) * V.scale;
-                    float sx = 1.f / (1.f + expf(-kx));
-                    float sy = 1.f / (1.f + expf(-ky));
+                    // x/y 不过 sigmoid（原始 logit；与导出图 Mul(2)→Add(格点)→Mul(stride) 同序，
+                    // float32 逐位对齐 golden）；只有 v 走 sigmoid。
+                    float kx = ((int8_t)(tsc ? xybt[s][((size_t)r * w + q) * 34 + 2 * k]
+                                             : pxy[s][((2 * k) * XY.h + r) * XY.rs + q]) - XY.zp) * XY.scale;
+                    float ky = ((int8_t)(tsc ? xybt[s][((size_t)r * w + q) * 34 + 2 * k + 1]
+                                             : pxy[s][((2 * k + 1) * XY.h + r) * XY.rs + q]) - XY.zp) * XY.scale;
+                    float kv = ((int8_t)(tsc ? vbt[s][((size_t)r * w + q) * 17 + k]
+                                             : pv[s][(k * V.h + r) * V.rs + q]) - V.zp) * V.scale;
                     float sv = 1.f / (1.f + expf(-kv));
-                    out0[(5 + 3 * k) * 2100 + anchor] = (2.f * sx + (float)q) * st;
-                    out0[(6 + 3 * k) * 2100 + anchor] = (2.f * sy + (float)r) * st;
+                    out0[(5 + 3 * k) * 2100 + anchor] = (2.f * kx + (float)q) * st;
+                    out0[(6 + 3 * k) * 2100 + anchor] = (2.f * ky + (float)r) * st;
                     out0[(7 + 3 * k) * 2100 + anchor] = sv;
                 }
                 anchor++;

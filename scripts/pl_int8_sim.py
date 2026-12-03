@@ -128,8 +128,12 @@ class PlSim:
     def _concat(self, op, keep_acc):
         out = self.view(op["out"])
         for p in op["parts"]:
-            deq = (self.view(p["src"]).astype(np.float32) - p["zp"]) * p["scale"]
-            out[p["off"]:p["off"] + p["c"]] = np.clip(np.round(deq / op["so"]) + op["zo"], -128, 127).astype(np.int8)
+            if p["scale"] == op["so"] and p["zp"] == op["zo"]:
+                # 同量化域：requant 恒等 → 纯拷贝（与板端 pl_full.cpp concat 快路径同口径，逐位一致）
+                out[p["off"]:p["off"] + p["c"]] = self.view(p["src"])
+            else:
+                deq = (self.view(p["src"]).astype(np.float32) - p["zp"]) * p["scale"]
+                out[p["off"]:p["off"] + p["c"]] = np.clip(np.round(deq / op["so"]) + op["zo"], -128, 127).astype(np.int8)
 
     def _maxpool(self, op, keep_acc):
         k, s, pad = op["k"], op["stride"], op["pad"]

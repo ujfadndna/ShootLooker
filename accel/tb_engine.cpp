@@ -4,6 +4,7 @@
 // acc_mode=2 的记录在比对前把上一次写进 acc 暂存区的部分和读回（驱动/板上同一物理区）。
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include <map>
 #include <ap_int.h>
@@ -18,7 +19,12 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
-    FILE* f = fopen("build/engine_vectors.bin", "rb");
+    // 门4（姿态 78 层）：csim 的工作目录在 HLS 工程子目录里，相对路径落不到仓库根，
+    // 所以优先 ENGINE_VECTORS 环境变量（run_csim.tcl 会设为绝对路径）。
+    const char* evp = getenv("ENGINE_VECTORS");
+    FILE* f = (evp && *evp) ? fopen(evp, "rb") : NULL;
+    if (!f) f = fopen("build/pose_engine_vectors.bin", "rb");
+    if (!f) f = fopen("build/engine_vectors.bin", "rb");
     if (!f) f = fopen("D:/Yolo_Red/build/engine_vectors.bin", "rb");
     if (!f) { perror("open vectors"); return 1; }
     uint32_t n = 0;
