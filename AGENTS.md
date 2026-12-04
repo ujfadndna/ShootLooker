@@ -39,6 +39,7 @@
 | 板端 bench / 串口取证 | `deploy/zynq/bench_conv.cpp` `bench_letterbox.cpp`；串口被动监听 `python tools/serial_tail.py out/xxx.log`（告警行打印、全量落盘） |
 | 时序质量（抖动/Accel） | `scripts/pose_temporal.py`（输入 `pose_view --save-jsonl` 的逐帧记录） |
 | 投篮动作指标（门 9） | `scripts/shot_metrics.py`（check/hold/diff/report）+ `scripts/shot_replay.py`（已拍素材过 int8 模拟器重放）；采集 `scripts/shot_capture.py`；判据与门 `docs/shot_metrics.md` |
+| 实时骨架画面 / 逐球实时反馈（上位机） | `python tools/host/pose_studio.py`（主画面+事件条+逐球三联回放+SPL 对色，连板即自动落盘 jsonl+帧；与 pose_view 互斥，板端单客户端）。简版查看器 `tools/host/pose_view.py`；双击启动 `open_viewer.bat`；协议 `tools/host/protocol.py` |
 
 ## 冲突优先级
 
