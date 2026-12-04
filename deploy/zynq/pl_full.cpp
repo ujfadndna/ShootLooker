@@ -460,6 +460,8 @@ void PlFull::glue(const uint8_t* op, int oplen) {
             }
 #ifndef PLFULL_NATIVE_MOCK
             if (ma || lsh) {                            // 引擎 mode=2：pl_requant 链逐行 requant 拷贝
+                // nwords 合同（12-04 二次定死）：64 位字数 = ceil(w/8)（引擎 mode 2 与 add 同构，
+                // 每迭代读 256 位字的 8B 槽、写一个 64 位字；256 位字语义的版本板上挂死）。
                 const int nwrow = (w + 7) / 8;
                 for (int ch = 0; ch < sc; ch++)
                     for (int r = 0; r < h; r++) {

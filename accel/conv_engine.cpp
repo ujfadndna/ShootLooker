@@ -10,6 +10,7 @@
 //  · 排水 RQ=8：64/8=8 组 × ~13 拍 ≈ 20 拍/像素。
 // 布局/约定沿用：NCHW、行 stride 对齐 32B、tile-major 权重块、acc_buf 部分和拆分、SiLU 查表。
 #include <ap_int.h>
+#include <cstdint>
 #include "pl_requant.h"
 
 #define LANES 64
@@ -64,7 +65,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 // 合并逻辑（gmem0 适配器 4.9K LUT 的主因）。写通道收窄为 2×8。HLS 214-215：同 bundle 的口适配器参数必须完全一致（读 8/64、写 2/8），
 // in 虽只读也要带相同写参数（不生效）。
 #pragma HLS INTERFACE m_axi port=in  offset=slave bundle=gmem0 depth=3328 num_read_outstanding=8 max_read_burst_length=64 num_write_outstanding=2 max_write_burst_length=8
-#pragma HLS INTERFACE m_axi port=acc_buf offset=slave bundle=gmem0 depth=1600 num_read_outstanding=8 max_read_burst_length=64 num_write_outstanding=2 max_write_burst_length=8
+#pragma HLS INTERFACE m_axi port=acc_buf offset=slave bundle=gmem0 depth=3328 num_read_outstanding=8 max_read_burst_length=64 num_write_outstanding=2 max_write_burst_length=8
 #pragma HLS INTERFACE m_axi port=wp  offset=slave bundle=gmem1 depth=4608 num_read_outstanding=8 max_read_burst_length=64
 #pragma HLS INTERFACE m_axi port=out offset=slave bundle=gmem2 depth=13312 num_write_outstanding=4 max_write_burst_length=64
 #pragma HLS INTERFACE s_axilite port=in    bundle=ctrl
@@ -161,20 +162,28 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     // SRDHM>>31；RDivPOT(max(−shift,0))；+zo；clamp8。全链复用 pl_requant 实例（mode 间互斥，
     // 零新增 DSP）；za=zp_in、Ma=q31、ls=shift、zo=zp_out 由驱动/描述符按段写入。
     // 段目的地址由驱动计算（dst 基址 + 段通道偏移），out 端口直写；wp 未用。
+    // 位宽合同（12-04 挂死复盘后定死，驱动 pl_full.cpp 同一提交对齐）：nwords = 64 位字数
+    // （ceil(w/8)），每次迭代写一个 64 位字。读写形状与 add（mode 1）完全同构——
+    // 首版 256 位读 + 每字 4×64 位写的形状在板上挂死（引擎 done 永不置位，探针单次调用
+    // 确定性复现；nwords=0 时 FSM 进出正常 → 死锁在循环体的写请求形状；add 同形状 1 写/迭代
+    // 板上工作正常）。RTL 侧旁证：mode 2 的 AWVALID 走 pp0 流水线谓词 + AWLEN=常量 1，
+    // 与 W 侧按 g 环尾排队的 4 拍不匹配（HP 口 AXI 协议违例即永久卡死）；2020.2 cosim 被
+    // 双口 m_axi 束 depth=0 的工具 bug 挡住（gmem0 的 in/acc_buf），波形无法取证，故改形状绕开。
     else if (mode == 2) {
+        // v4（12-04）：计算形状=v2 同源（II=1 流水，串行 requant，DSP 最省），写形状=v3（每迭代
+        // 单拍写一个 64 位字，与 add 同构——4×64 突发写形状板上挂死）。nwords=64 位字数。
+        // in[wi] 每 4 迭代重复读同一 256 位字（读放大 4×，AXI 读带宽富余无碍）。
         for (int i = 0; i < nwords; i++) {
-            ap_uint<64> w = in[i];
+            const int wi = i >> 2, lane = i & 3;
+            ap_uint<256> w256 = in[wi];
             ap_uint<64> ow = 0;
-            for (int u = 0; u < 8; u++) {
-#pragma HLS UNROLL
-                const ap_int<9> da = (ap_int<9>)((ap_int<8>)w.range(u * 8 + 7, u * 8)) - (ap_int<9>)za;
-                ap_int<8> r = pl_requant(da, 0, Ma, ls, zo);
-                ow.range(u * 8 + 7, u * 8) = (ap_uint<8>)r;
+            for (int g = 0; g < 8; g++) {
+#pragma HLS PIPELINE II=1
+                const int e = lane * 8 + g;   // 本 lane 的 8 字节之一（每步 1 字节）
+                const ap_int<9> da = (ap_int<9>)((ap_int<8>)w256.range(e * 8 + 7, e * 8)) - (ap_int<9>)za;
+                ow = (ow >> 8) | ((ap_uint<64>)((ap_uint<8>)pl_requant(da, 0, Ma, ls, zo)) << 56);
             }
-            for (int j = 0; j < 4; j++) {
-#pragma HLS UNROLL
-                out[(i << 2) + j] = ow.range(j * 64 + 63, j * 64);
-            }
+            out[i] = ow;
         }
         return;
     }
@@ -182,6 +191,10 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     // −inf），窗口取 max（比较无舍入 → 与 pl_rtl_sim._maxpool 逐位天然一致）。寄存器映射（复用
     // add 的 0xd8..0x100 空位）：za=c 通道数、zb=h 输入高、Ma=w 输入宽、Mb=k、ls=stride、zo=pad。
     // out 尺寸 = h+2p−k+1（行主序，rs_out 由 wout 派生：引擎内 mask 对齐即可）。
+    // S2b 才启用（ENGINE_MODE_34 显式定义）：①uint8_t 字节指针访问过不了 HLS 前端（214-124 实锤，
+    // GCC 靠 ap_int.h 传递引入 cstdint 掩盖）；②m_axi 指针按字节粒度访问 = 32B 读放大，待按
+    // mode 2 的 256 位字范式重设计；③csim 向量未盖（向量只含 conv 层）。位流只装已验证面。
+#ifdef ENGINE_MODE_34
     else if (mode == 3) {
         const int C_ = za, H_ = zb, W_ = Ma, K_ = Mb, S_ = ls, PD_ = zo;
         const int RSi3 = (W_ + 31) & ~31;                 // 输入行字节对齐
@@ -233,6 +246,7 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
         }
         return;
     }
+#endif  // ENGINE_MODE_34
     // 权重：每 lane 一个 32 位字宽 BRAM（512×32），4 个连续 k 打包；存无符号偏置 w' = w + 128
     ap_uint<32> w[LANES][K_MAX / KP];
 #pragma HLS ARRAY_PARTITION variable=w complete dim=1

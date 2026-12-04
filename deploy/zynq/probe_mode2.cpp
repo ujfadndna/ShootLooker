@@ -12,7 +12,7 @@
 
 #define CTRL_PA  0x43C00000
 #define ARENA_PA 0x3F000000
-#define ACT_BASE 0x4578560        // 与部署层表 act_base 一致
+#define ACT_BASE 4578560        // 层表 act_base（十进制 4578560 = 0x45DD80；原 0x4578560 是进制错，指到 16MB 映射外）
 static volatile uint32_t* ctrl;
 static uint8_t* arena;
 

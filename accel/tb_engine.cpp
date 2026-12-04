@@ -19,8 +19,76 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                  int P, int ST, int STin, int rpb, int pblk, int lw, int sRn,
                  int plane_words, int cinnw, int resident);
 
+int mode2_ref(int8_t code, int za, int Ma, int ls, int zo) {
+    // S0.2 规范 §1 concat requant 的独立 host 实现（不依赖 pl_requant.h，交叉背书）：
+    // x=sat32(code−za); xs=sat32(x<<max(ls,0)); ab=xs·q31; SRDHM→RDivPOT(max(−ls,0)); +zo; clamp8
+    long long x = (long long)code - za;
+    if (x > 2147483647LL) x = 2147483647LL;
+    if (x < -2147483648LL) x = -2147483648LL;
+    int lup = ls > 0 ? ls : 0;
+    long long xs = x << lup;
+    if (xs > 2147483647LL) xs = 2147483647LL;
+    if (xs < -2147483648LL) xs = -2147483648LL;
+    long long ab = xs * (long long)Ma;
+    long long num = ab + (ab >= 0 ? (1LL << 30) : (1 - (1LL << 30)));   // SRDHM 半值远离零
+    long long mag = num < 0 ? -num : num;
+    mag >>= 31;                                                          // 向零截移
+    long long h = num < 0 ? -mag : mag;
+    int rs = ls < 0 ? -ls : 0;
+    long long r = h;
+    if (rs > 0) {
+        long long mask = (1LL << rs) - 1;
+        long long rem = h & mask;
+        long long thr = (mask >> 1) + (h < 0 ? 1 : 0);   // gemmlowp 原版：正数阈值 2^(rs−1)−1、负数 2^(rs−1)
+        r = (h >> rs) + (rem > thr ? 1 : 0);             // 严格大于才进位
+    }
+    long long o = r + zo;
+    if (o > 127) o = 127;
+    if (o < -128) o = -128;
+    return (int)o;
+}
+
+void tb_mode2_unit() {
+    // S2a mode 2 单元向量：8 × 256bit 字 = 256 元素覆盖全部 int8 码，4 组参数（za/ls 正负、q31 边界）。
+    // nwords 语义 = 256 位字数（驱动 ceil(w/32)）。黄金 = mode2_ref 逐元素独立实现。
+    struct KV { int za, Ma, ls, zo; } kv[4] = {
+        {5, (int)0x6F0972CA, 2, -3},      // 正 shift、普通 zp
+        {-128, (int)0x5253D2E5, -3, 120}, // 负 shift（走 RDivPOT）、za 下界
+        {127, (int)0x40000000, 0, -128},  // q31 下边界、zo 下界、za 上界
+        {-13, (int)0x71522C4B, -1, 7},    // 负 shift 单步
+    };
+    const int NW = 32;                    // 64 位字数 = 256 元素（新合同：nwords = ceil(w/8)）
+    std::vector<ap_uint<256> > in2(NW / 4), acc2(8);
+    for (int i = 0; i < NW * 8; i++) {
+        ap_uint<8> code = (ap_uint<8>)(i - 128);          // 全码覆盖：-128..127
+        in2[i / 32].range((i % 32) * 8 + 7, (i % 32) * 8) = code;
+    }
+    std::vector<ap_uint<64> > out2(NW);
+    int total_err = 0;
+    for (int t = 0; t < 4; t++) {
+        conv_engine(in2.data(), in2.data(), out2.data(), acc2.data(), 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    2, NW, kv[t].za, 0, kv[t].Ma, 0, kv[t].ls, kv[t].zo,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        int err = 0, first = -1;
+        for (int i = 0; i < NW * 8; i++) {
+            int got = (int8_t)out2[i / 8].range((i % 8) * 8 + 7, (i % 8) * 8);
+            int exp = mode2_ref((int8_t)(i - 128), kv[t].za, kv[t].Ma, kv[t].ls, kv[t].zo);
+            if (got != exp) { if (first < 0) first = i; err++; }
+        }
+        total_err += err;
+        printf("MODE2_UNIT t%d za=%d Ma=0x%08X ls=%2d zo=%4d ERR=%d/256 first=%d\n",
+               t, kv[t].za, (unsigned)kv[t].Ma, kv[t].ls, kv[t].zo, err, first);
+    }
+    printf(total_err ? "MODE2_UNIT_FAIL\n" : "MODE2_UNIT_PASS\n");
+    if (total_err) exit(1);
+}
+
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
+    tb_mode2_unit();
+    // cosim 最小化开关：只跑 mode 2 单元（RTL 仿整网 65 层要数小时；定位板上 mode 2 挂死用）
+    if (getenv("ENGINE_TB_MODE2_ONLY")) { printf("MODE2_ONLY_DONE\n"); return 0; }
     // 门4（姿态 78 层）：csim 的工作目录在 HLS 工程子目录里，相对路径落不到仓库根，
     // 所以优先 ENGINE_VECTORS 环境变量（run_csim.tcl 会设为绝对路径）。
     const char* evp = getenv("ENGINE_VECTORS");
