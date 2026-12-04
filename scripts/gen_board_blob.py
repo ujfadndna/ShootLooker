@@ -48,10 +48,12 @@ def main():
                                    op["sa"], op["za"], op["sb"], op["zb"], op["so"], op["zo"])
                         + struct.pack("<4i", op.get("engine", 0), op.get("ma", 0), op.get("mb", 0), op.get("ls", 0)))
         elif k == "concat":
+            # E9-v1.5 S2：段尾补 ma/ls（引擎 mode=2 逐段 requant 参数；同域段=0/0 → 驱动 memcpy）
             body = struct.pack("<i4i", 2, tid[op["out"]], op["c"], op["h"], op["w"])
             body += struct.pack("<i", len(op["parts"]))
             for p in op["parts"]:
                 body += struct.pack("<3ifi", tid[p["src"]], p["c"], p["off"], p["scale"], p["zp"])
+                body += struct.pack("<2i", p.get("ma", 0), p.get("ls", 0))
             ops.append(body)
         elif k == "maxpool":
             ops.append(struct.pack("<i8i", 3, tid[op["src"]], tid[op["out"]], op["c"], op["h"],

@@ -66,6 +66,26 @@ int main(int argc, char** argv) {
         c[0x68 / 4] = hout;  c[0x70 / 4] = wout;  c[0x78 / 4] = k;    c[0x80 / 4] = stride;
         c[0x88 / 4] = pad;   c[0x90 / 4] = tiles; c[0x98 / 4] = silu; c[0xa0 / 4] = zi;
         c[0xa8 / 4] = zm;    c[0xb0 / 4] = zo;    c[0xb8 / 4] = 0;    c[0xc0 / 4] = p_off;
+        /* E9-v1.5 L3：形状派生常量（与 conv_engine.cpp 原公式/pl_full.cpp 写入口逐位一致）。
+         * ENG_IN_MAX/ENG_PB_MAX 必须与 conv_engine.cpp 的 #define IN_MAX/PB_MAX 一致。 */
+        {   static const int ENG_IN_MAX = 57344, ENG_PB_MAX = 192;
+            const int RSi = (win + 31) & ~31, RSo = (wout + 31) & ~31;
+            int rpb = ENG_PB_MAX / wout;
+            const int alt = ENG_IN_MAX / (cin * RSi);
+            if (alt < rpb) rpb = alt;
+            if (rpb < 1) rpb = 1;
+            if (k == 3) rpb = 1;
+            c[0x108 / 4] = (uint32_t)(hout * wout);
+            c[0x110 / 4] = (uint32_t)(hout * RSo);
+            c[0x118 / 4] = (uint32_t)(hin * RSi);
+            c[0x120 / 4] = (uint32_t)rpb;
+            c[0x128 / 4] = (uint32_t)(rpb * wout);
+            c[0x130 / 4] = (uint32_t)((rpb * RSi) >> 5);
+            c[0x138 / 4] = (uint32_t)(stride * (RSi >> 5));
+            c[0x140 / 4] = (uint32_t)(hin * (RSi >> 5));
+            c[0x148 / 4] = (uint32_t)(cin * (RSi >> 5));
+            c[0x150 / 4] = (uint32_t)((cin * hin * RSi <= ENG_IN_MAX) ? 1 : 0);
+        }
         double t0 = now_ms();
         c[0] = 1;
         while (!(c[0] & 2)) {}

@@ -302,6 +302,35 @@ void PlFull::conv(const PlConv& p) {
     ctrl[0xa8 / 4] = p.z_mid;    ctrl[0xb0 / 4] = p.z_out;
     ctrl[0xb8 / 4] = (uint32_t)p.w_off;
     ctrl[0xc0 / 4] = param_blob_off + (uint32_t)p.param_off;
+    /* E9-v1.5 L3：形状派生常量直供（引擎删 mul32u×9/sdiv×2）。数值与引擎原公式逐位一致：
+     *   RSi=(win+31)&~31; RSo=(wout+31)&~31; P=hout·wout; ST=hout·RSo; STin=hin·RSi;
+     *   rpb=max(1,min(PB_MAX/wout, IN_MAX/(cin·RSi)))，k==3 → 1; pblk=rpb·wout; lw=(rpb·RSi)>>5;
+     *   sRn=stride·(RSi>>5); plane_words=hin·(RSi>>5); cinnw=cin·(RSi>>5); resident=(cin·STin)<=IN_MAX
+     * ENG_IN_MAX/ENG_PB_MAX 必须与 conv_engine.cpp 的 #define IN_MAX/PB_MAX 一致（plfull_case 对拍兜底）。 */
+    static const int ENG_IN_MAX = 57344, ENG_PB_MAX = 192;
+    const int RSi = (p.win + 31) & ~31;
+    const int RSo = (p.wout + 31) & ~31;
+    const int eng_P = p.hout * p.wout;
+    const int eng_ST = p.hout * RSo;
+    const int eng_STin = p.hin * RSi;
+    int eng_rpb = 1;
+    if (p.k != 3) {
+        const int a = ENG_PB_MAX / p.wout;
+        const int b = ENG_IN_MAX / (p.cin * RSi);
+        eng_rpb = (a < b) ? a : b;
+        if (eng_rpb < 1) eng_rpb = 1;
+    }
+    const int eng_pblk = eng_rpb * p.wout;
+    const int eng_lw = (eng_rpb * RSi) >> 5;
+    const int eng_sRn = p.stride * (RSi >> 5);
+    const int eng_plane_words = p.hin * (RSi >> 5);
+    const int eng_cinnw = p.cin * (RSi >> 5);
+    const int eng_resident = (p.cin * eng_STin <= ENG_IN_MAX) ? 1 : 0;
+    ctrl[0x108 / 4] = (uint32_t)eng_P;           ctrl[0x110 / 4] = (uint32_t)eng_ST;
+    ctrl[0x118 / 4] = (uint32_t)eng_STin;        ctrl[0x120 / 4] = (uint32_t)eng_rpb;
+    ctrl[0x128 / 4] = (uint32_t)eng_pblk;        ctrl[0x130 / 4] = (uint32_t)eng_lw;
+    ctrl[0x138 / 4] = (uint32_t)eng_sRn;         ctrl[0x140 / 4] = (uint32_t)eng_plane_words;
+    ctrl[0x148 / 4] = (uint32_t)eng_cinnw;       ctrl[0x150 / 4] = (uint32_t)eng_resident;
     // C6 cache 模式的引擎交接维护（HP 非一致）：clean 输入（ARM 刚写的激活）→ PL 读 DDR；
     // 输出/acc 范围先清陈旧脏行（防其后续被逐出覆盖 PL 写入）；PL 写完后 invalidate 输出 → ARM 重读 DDR。
     if (s_arena_cache) {
@@ -349,7 +378,7 @@ void PlFull::pl_add_engine(const PlTensor& A, const PlTensor& B, const PlTensor&
 #endif
 }
 
-void PlFull::glue(const uint8_t* op) {
+void PlFull::glue(const uint8_t* op, int oplen) {
     const uint8_t* p = op;
     int kind = rd<int>(p);
     if (kind == 1) {           // add：反量化相加再量化（与模拟器同口径，rintf 半偶）
@@ -402,14 +431,25 @@ void PlFull::glue(const uint8_t* op) {
                     po[io] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                 }
 #endif
-    } else if (kind == 2) {    // concat：按通道偏移拷贝 + requant
+    } else if (kind == 2) {    // concat：按通道偏移拷贝 + requant（同域 memcpy / 引擎 mode=2 逐行 requant 拷贝）
         int o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         int np = rd<int>(p);
         const PlTensor& O = tens[o]; uint8_t* po = tp(o);
         const PlfInv inv = plf_inv(O.scale);
+        // E9-v1.5 S2：新旧 blob 判别——旧段=20B（tid,c,off,scale,zp），新段=28B（+ma/ls）。
+        // op len = 24(头:kind+out+c+h+w+nparts) + np×段长；两种都算不中 → 解析错误（blob 与二进制不配套）。
+        const int len_old = 24 + np * 20, len_new = 24 + np * 28;
+        const bool has_ma = (oplen == len_new);
+        if (!has_ma && oplen != len_old) {
+            printf("GLUE_FMT_ERR kind=2 oplen=%d expect %d(old)/%d(new) np=%d\n",
+                   oplen, len_old, len_new, np);
+            return;
+        }
         for (int i = 0; i < np; i++) {
             int s = rd<int>(p), sc = rd<int>(p), off = rd<int>(p);
             float ss = rd<float>(p); int sz = rd<int>(p);
+            int ma = 0, lsh = 0;                     // 同域 memcpy 路径默认值
+            if (has_ma) { ma = rd<int>(p); lsh = rd<int>(p); }   // E9-v1.5 S2：mode=2 逐段 requant 参数
             const PlTensor& S = tens[s]; const uint8_t* ps = tp(s);
             if (ss == O.scale && sz == O.zp) {          // 同量化域：requant 恒等 → 纯行拷贝（concat-share 路径）
                 for (int ch = 0; ch < sc; ch++)
@@ -418,28 +458,41 @@ void PlFull::glue(const uint8_t* op) {
                                (size_t)w);
                 continue;
             }
-#if defined(__ARM_NEON__) || defined(__ARM_NEON)
-            for (int ch = 0; ch < sc; ch++)
-                for (int r = 0; r < h; r++) {
-                    const int8_t* sr = (const int8_t*)ps + (ch * S.h + r) * S.rs;
-                    uint8_t* orow = po + ((off + ch) * h + r) * O.rs;
-                    int q = 0;
-                    for (; q + 16 <= w; q += 16) {
-                        float32x4_t v[4];
-                        plf_deq_i8x16(sr + q, sz, ss, v);
-                        vst1q_u8(orow + q, plf_quant8x16(v, inv, O.zp));
+#ifndef PLFULL_NATIVE_MOCK
+            if (ma || lsh) {                            // 引擎 mode=2：pl_requant 链逐行 requant 拷贝
+                const int nwrow = (w + 7) / 8;
+                for (int ch = 0; ch < sc; ch++)
+                    for (int r = 0; r < h; r++) {
+                        uint8_t* drow = po + ((size_t)(off + ch) * h + r) * O.rs;
+                        const uint8_t* srow = ps + (size_t)ch * S.h * S.rs + (size_t)r * S.rs;
+                        if (s_arena_cache) {            // 源由 PL conv 写入（无需 clean）；先清 dst 陈旧脏行
+                            PLF_CM(drow, (size_t)nwrow * 8);
+                        }
+                        ctrl[0x10 / 4] = (uint32_t)(ARENA_PA + act_base + S.addr +
+                                                    (size_t)ch * S.h * S.rs + (size_t)r * S.rs);
+                        ctrl[0x14 / 4] = 0;
+                        ctrl[0x28 / 4] = (uint32_t)(ARENA_PA + act_base + O.addr +
+                                                    (size_t)(off + ch) * h * O.rs + (size_t)r * O.rs);
+                        ctrl[0x2c / 4] = 0;
+                        ctrl[0x40 / 4] = 0;             // acc_mode
+                        ctrl[0xa0 / 4] = (uint32_t)sz;  // zp_in
+                        ctrl[0xc8 / 4] = 2;             // mode = concat requant
+                        ctrl[0xd0 / 4] = (uint32_t)nwrow;
+                        ctrl[0xd8 / 4] = (uint32_t)sz;  // za = zp_in
+                        ctrl[0xe8 / 4] = (uint32_t)ma;  // q31
+                        ctrl[0xf8 / 4] = (uint32_t)lsh; // shift
+                        ctrl[0x100 / 4] = (uint32_t)O.zp;
+                        ctrl[0] = 1;
+                        while (!(ctrl[0] & 2)) {}
+                        ctrl[0xc8 / 4] = 0;
+                        if (s_arena_cache) {            // dst 由 PL 写入 → invalidate 后 ARM 才能读
+                            PLF_CM(drow, (size_t)nwrow * 8);
+                        }
                     }
-                    for (; q + 8 <= w; q += 8) {
-                        float32x4x2_t v = plf_deq_i8(sr + q, sz, ss);
-                        vst1_u8(orow + q, plf_quant8(v.val[0], v.val[1], inv, O.zp));
-                    }
-                    for (; q < w; q++) {
-                        float v = ((int8_t)sr[q] - sz) * ss;
-                        int code = (int)rintf(plf_div1(v, inv)) + O.zp;
-                        orow[q] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
-                    }
-                }
-#else
+                continue;
+            }
+#endif
+            // 回退（mock / 旧 blob 无 ma·ls）：float 逐像素 requant（原标量路径，mock 下 x86 无 PL）
             for (int ch = 0; ch < sc; ch++)
                 for (int r = 0; r < h; r++)
                     for (int q = 0; q < w; q++) {
@@ -449,7 +502,6 @@ void PlFull::glue(const uint8_t* op) {
                         int code = (int)rintf(plf_div1(v, inv)) + O.zp;
                         po[io] = (uint8_t)(code < -128 ? -128 : (code > 127 ? 127 : code));
                     }
-#endif
         }
     } else if (kind == 3) {    // maxpool k5 s1 p2，补边用 -128（等价于 fp32 的 -inf）
         int s = rd<int>(p), o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
@@ -733,8 +785,10 @@ void PlFull::tail_pose(float* out0) {
     }
     // E9 tail 提速（位恒等）：box/xy/v 通道主序平面 → "每锚点连续"，消除逐字节跨步 gather 的 cache 代价。
     // 320 输入下三尺度 ≤40×40，scratch 预留 48×48；若出现更大头（导出器不允许）退回原 gather（tsc=false）。
+    // E9 尾单 2（12-03）：40×40 实测转置净亏 +4.5ms（拷贝成本 > gather 收益），位恒等 → 默认回退 gather。
+    // 静态 scratch 保留（更大头时仍可由驱动置位启用）。
     static uint8_t bxbt[3][48 * 48 * 64], xybt[3][48 * 48 * 34], vbt[3][48 * 48 * 17];
-    bool tsc = true;
+    bool tsc = false;   // 尾单2：默认回退逐字节 gather（净省 4.5ms，位恒等；见 docs/superpowers/plans/2026-12-03-rtl-inference.md）
     for (int s = 0; s < 3 && tsc; s++) {
         const PlTensor& B = *Bt[s]; const PlTensor& XY = *XYt[s]; const PlTensor& V = *Vt[s];
         if (B.h > 48 || B.w > 48 || XY.h > 48 || XY.w > 48 || V.h > 48 || V.w > 48) tsc = false;
@@ -919,7 +973,7 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
             conv(convs[ci]);
             conv_ms += now_ms() - a;
         } else {
-            glue(op);
+            glue(op, (int)ops[i].size());
             glue_ms += now_ms() - a;
         }
         if (optime && kind != 0 && kind < 8) {

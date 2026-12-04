@@ -90,7 +90,9 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-prefix", default="export/pl_int8")
     ap.add_argument("--concat-share", action="store_true",
-                    help="拼接分支强制共域+零拷贝（省 ARM 拷贝但量化变粗，用于对照）")
+                    help="拼接分支强制共域+零拷贝（域不合并时数值错误，仅对照用）")
+    ap.add_argument("--concat-propagate", action="store_true",
+                    help="E9：concat 目的域反向传播给源张量（零拷贝且数值正确；细分支量化变粗，需门1裁决）")
     args = ap.parse_args()
 
     m = shape_inference.infer_shapes(onnx.load(args.onnx))
@@ -169,8 +171,11 @@ def main():
     # 域分组：保值算子强制共域 → 零 requant。
     # Split/MaxPool/Resize 共域是免费的（输出范围=输入范围）；Concat 共域会把细分支量化粗
     # （实测 model.8/Split_output_1 被迫 0.088 步长，自身只需 0.023，粗 3.9 倍），
-    # 默认不共域，改由 ARM 做带 requant 的拼接拷贝。--concat-share 可切回零拷贝对照。
-    share_ops = ("Split", "MaxPool", "Resize") + (("Concat",) if args.concat_share else ())
+    # 默认不共域，改由 ARM 做带 requant 的拼接拷贝。--concat-share 可切回零拷贝对照
+    # （域不合并→数值错误）；--concat-propagate=E9 修复：目的域锚定合并，零拷贝且数值正确。
+    share_ops = ("Split", "MaxPool", "Resize")
+    if args.concat_share or args.concat_propagate:
+        share_ops += ("Concat",)
     dom = UF()
     for t in pl_tensors:
         dom.find(t)
@@ -178,10 +183,17 @@ def main():
         n = nodes[i]
         if n.op_type in share_ops:
             ts = [t for t in list(n.input) + list(n.output) if t in pl_set]
-            for t in ts[1:]:
-                dom.union(ts[0], t)
+            if args.concat_propagate and n.op_type == "Concat" and n.output[0] in pl_set:
+                # E9：目的域反向传播——组 scale=组内最大，锚定方向不影响结果，
+                # 但必须把 out 并进组（别名后消费方按 out 域读，段域必须一致）
+                for t in ts:
+                    if t != n.output[0]:
+                        dom.union(n.output[0], t)
+            else:
+                for t in ts[1:]:
+                    dom.union(ts[0], t)
     # 内存别名分组：只有同 H,W 且共域的算子能共享缓冲
-    ali_ops = ("Split",) + (("Concat",) if args.concat_share else ())
+    ali_ops = ("Split",) + (("Concat",) if (args.concat_share or args.concat_propagate) else ())
     ali = UF()
     for t in pl_tensors:
         ali.find(t)
@@ -439,15 +451,24 @@ def main():
         op = n.op_type
         if op in ("Constant", "Sigmoid", "Mul", "Split"):
             continue
-        if op == "Concat" and args.concat_share:
+        if op == "Concat" and (args.concat_share or args.concat_propagate):
             continue
         if op == "Concat":
             ins = [t for t in n.input if t in pl_set]
             out = n.output[0]
             cum, parts = 0, []
+            so_ = scale[out]
             for t in ins:
                 c = shape(t)[1]
-                parts.append(dict(src=t, addr=arena[t], c=c, off=cum, scale=scale[t], zp=zp[t]))
+                # E9-v1.5 S2（mode 2）：逐段 requant 乘子/移位（s_seg/s_out → q31, shift），
+                # 引擎 mode=2 与 pl_requant 同链逐位；同 scale+同 zp 段由驱动走 memcpy 快路径（不耗引擎）。
+                same = (scale[t] == so_) and (zp[t] == zp[out])
+                if same:
+                    ma_i, ls_i = 0, 0
+                else:
+                    ma_i, ls_i = quantize_multiplier(float(scale[t]) / float(so_))
+                parts.append(dict(src=t, addr=arena[t], c=c, off=cum, scale=scale[t], zp=zp[t],
+                                  ma=ma_i, ls=ls_i))
                 cum += c
             layer_ops.append(dict(op="concat", out=out, name=n.name, out_addr=arena[out],
                                   c=cum, h=shape(out)[2], w=shape(out)[3],

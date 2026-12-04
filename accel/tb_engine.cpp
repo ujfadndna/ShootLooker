@@ -15,7 +15,9 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                  int k, int stride, int pad, int oc_tiles,
                  int has_silu, int zp_in, int zp_mid, int zp_out,
                  int w_off, int p_off,
-                 int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo);
+                 int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo,
+                 int P, int ST, int STin, int rpb, int pblk, int lw, int sRn,
+                 int plane_words, int cinnw, int resident);
 
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -43,8 +45,22 @@ int main() {
         if (fread(in.data(), 32, nw_in, f) != (size_t)nw_in ||
             fread(wp.data(), 32, nw_wp, f) != (size_t)nw_wp ||
             fread(exp.data(), 32, nw_out, f) != (size_t)nw_out) { printf("TRUNC_DATA %u\n", i); return 1; }
+        // E9-v1.5 L3：形状派生常量（与 conv_engine.cpp 原公式/pl_full.cpp 写入口逐位一致）
+        const int IN_MAX_ = 57344, PB_MAX_ = 192;
+        const int RSi_ = (win + 31) & ~31, RSo_ = (wout + 31) & ~31;
+        int rpb_ = PB_MAX_ / wout;
+        const int alt_ = IN_MAX_ / (cin * RSi_);
+        if (alt_ < rpb_) rpb_ = alt_;
+        if (rpb_ < 1) rpb_ = 1;
+        if (k == 3) rpb_ = 1;
+        const int P_ = hout * wout, ST_ = hout * RSo_, STin_ = hin * RSi_;
+        const int pblk_ = rpb_ * wout, lw_ = (rpb_ * RSi_) >> 5;
+        const int sRn_ = stride * (RSi_ >> 5);
+        const int plane_words_ = hin * (RSi_ >> 5), cinnw_ = cin * (RSi_ >> 5);
+        const int resident_ = (cin * STin_ <= IN_MAX_) ? 1 : 0;
         conv_engine(in.data(), wp.data(), out.data(), acc_scr.data(), acc_mode,
-                    cin, cout, hin, win, hout, wout, k, stride, pad, tiles, silu, zi, zm, zo, 0, p_off, 0, 0, 0, 0, 0, 0, 0, 0);
+                    cin, cout, hin, win, hout, wout, k, stride, pad, tiles, silu, zi, zm, zo, 0, p_off, 0, 0, 0, 0, 0, 0, 0, 0,
+                    P_, ST_, STin_, rpb_, pblk_, lw_, sRn_, plane_words_, cinnw_, resident_);
         int err = 0, first = -1, elems;
         if (acc_mode == 1) {
             // out 不写；比 acc 暂存区（256 位字，每字 8 lane 的 int32）

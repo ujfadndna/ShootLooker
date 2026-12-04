@@ -51,7 +51,9 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
                  int k, int stride, int pad, int oc_tiles,
                  int has_silu, int zp_in, int zp_mid, int zp_out,
                  int w_off, int p_off,
-                 int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo) {
+                 int mode, int nwords, int za, int zb, int Ma, int Mb, int ls, int zo,
+                 int P, int ST, int STin, int rpb, int pblk, int lw, int sRn,
+                 int plane_words, int cinnw, int resident) {
 // R2a（12-02）：曾在飞突发 8→4 省 BRAM，板测 conv +4% 后恢复 8（见下）；out 口（64 位宽）保持 4。
 // R2c（12-02）：mul32u 在 E 版被 HLS 复制成 9 份（~100 LUT/份，本意"单实例共享"）；ALLOCATION 限 1 份（UG1448 语法，
 // 放调用方作用域）。调用点全在每层一次的常量计算里、不在流水环内，不影响 II。
@@ -94,6 +96,18 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS INTERFACE s_axilite port=Mb     bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=ls     bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=zo     bundle=ctrl
+// E9-v1.5 L3：形状派生常量直供（引擎删 mul32u×9 + sdiv×2，≈−1.1K LUT）。驱动/描述符按
+// docs/design/engine_v15_spec.md 的公式离线算好写入；数值必须与原引擎公式逐位一致。
+#pragma HLS INTERFACE s_axilite port=P            bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=ST           bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=STin         bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=rpb          bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=pblk         bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=lw           bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=sRn          bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=plane_words  bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=cinnw        bundle=ctrl
+#pragma HLS INTERFACE s_axilite port=resident     bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=return   bundle=ctrl
     // ---- M4c：elementwise add（mode=1）。a/b 行主序 int8 张量同形（rs 对齐 32B），每字 32 元素。
     // a 走 gmem0（in 基址寄存器 = a 地址）、b 走 gmem1（wp 基址 = b 地址）、out 走 gmem2——驱动按算子写基址即可。
@@ -142,6 +156,83 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
         }
         return;
     }
+    // ---- E9-v1.5 S2（mode 2）：concat 逐段 requant 拷贝。与 pl_requant.h / pl_rtl_sim.concat_int8
+    // 逐位同链（S0.2 规范 §1）：x=sat32(code−zp_in)；xs=sat32(x<<max(shift,0))；ab=xs·q31；
+    // SRDHM>>31；RDivPOT(max(−shift,0))；+zo；clamp8。全链复用 pl_requant 实例（mode 间互斥，
+    // 零新增 DSP）；za=zp_in、Ma=q31、ls=shift、zo=zp_out 由驱动/描述符按段写入。
+    // 段目的地址由驱动计算（dst 基址 + 段通道偏移），out 端口直写；wp 未用。
+    else if (mode == 2) {
+        for (int i = 0; i < nwords; i++) {
+            ap_uint<64> w = in[i];
+            ap_uint<64> ow = 0;
+            for (int u = 0; u < 8; u++) {
+#pragma HLS UNROLL
+                const ap_int<9> da = (ap_int<9>)((ap_int<8>)w.range(u * 8 + 7, u * 8)) - (ap_int<9>)za;
+                ap_int<8> r = pl_requant(da, 0, Ma, ls, zo);
+                ow.range(u * 8 + 7, u * 8) = (ap_uint<8>)r;
+            }
+            for (int j = 0; j < 4; j++) {
+#pragma HLS UNROLL
+                out[(i << 2) + j] = ow.range(j * 64 + 63, j * 64);
+            }
+        }
+        return;
+    }
+    // ---- E9-v1.5 S2（mode 3）：maxpool k×k s p（SPPF 口径 k5 s1 p2）。纯整数：补边 −128（int 域
+    // −inf），窗口取 max（比较无舍入 → 与 pl_rtl_sim._maxpool 逐位天然一致）。寄存器映射（复用
+    // add 的 0xd8..0x100 空位）：za=c 通道数、zb=h 输入高、Ma=w 输入宽、Mb=k、ls=stride、zo=pad。
+    // out 尺寸 = h+2p−k+1（行主序，rs_out 由 wout 派生：引擎内 mask 对齐即可）。
+    else if (mode == 3) {
+        const int C_ = za, H_ = zb, W_ = Ma, K_ = Mb, S_ = ls, PD_ = zo;
+        const int RSi3 = (W_ + 31) & ~31;                 // 输入行字节对齐
+        const int RSo3 = ((W_ + 2 * PD_ - K_ + 1) + 31) & ~31;
+        const int HO3 = H_ + 2 * PD_ - K_ + 1, WO3 = W_ + 2 * PD_ - K_ + 1;
+        const int nw_in = RSi3 >> 5;                      // 输入行 256 位字数
+        for (int ic = 0; ic < C_; ic++) {
+            const uint8_t* plane = (const uint8_t*)in + (size_t)ic * H_ * RSi3;
+            uint8_t* oplane = (uint8_t*)out + (size_t)ic * HO3 * RSo3;
+            for (int oy = 0; oy < HO3; oy++) {
+                for (int ox = 0; ox < WO3; ox++) {
+#pragma HLS PIPELINE II=1
+                    int m = -128;
+                    for (int ky = 0; ky < K_; ky++) {
+                        const int iy = oy * S_ + ky - PD_;
+                        if (iy < 0 || iy >= H_) continue;
+                        for (int kx = 0; kx < K_; kx++) {
+                            const int ix = ox * S_ + kx - PD_;
+                            if (ix < 0 || ix >= W_) continue;
+                            const int v = (int)(int8_t)plane[iy * RSi3 + ix];
+                            if (v > m) m = v;
+                        }
+                    }
+                    oplane[oy * RSo3 + ox] = (uint8_t)m;
+                }
+            }
+        }
+        return;
+    }
+    // ---- E9-v1.5 S2（mode 4）：resize nearest ×2（h/w 各倍增，字节复制，纯整数千位一致）。
+    // 寄存器映射：za=c、zb=h_in、Ma=w_in。out = 2h×2w，行主序 rs_out = (2·w_in 对齐 32)。
+    else if (mode == 4) {
+        const int C_ = za, H_ = zb, W_ = Ma;
+        const int RSi4 = (W_ + 31) & ~31;
+        const int RSo4 = ((W_ * 2) + 31) & ~31;
+        for (int ic = 0; ic < C_; ic++) {
+            const uint8_t* plane = (const uint8_t*)in + (size_t)ic * H_ * RSi4;
+            uint8_t* oplane = (uint8_t*)out + (size_t)ic * (H_ * 2) * RSo4;
+            for (int r = 0; r < H_; r++) {
+                for (int q = 0; q < W_; q++) {
+#pragma HLS PIPELINE II=1
+                    const uint8_t b = plane[r * RSi4 + q];
+                    oplane[(r * 2) * RSo4 + q * 2] = b;
+                    oplane[(r * 2) * RSo4 + q * 2 + 1] = b;
+                    oplane[(r * 2 + 1) * RSo4 + q * 2] = b;
+                    oplane[(r * 2 + 1) * RSo4 + q * 2 + 1] = b;
+                }
+            }
+        }
+        return;
+    }
     // 权重：每 lane 一个 32 位字宽 BRAM（512×32），4 个连续 k 打包；存无符号偏置 w' = w + 128
     ap_uint<32> w[LANES][K_MAX / KP];
 #pragma HLS ARRAY_PARTITION variable=w complete dim=1
@@ -170,26 +261,18 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 
     const int RSi = (win + 31) & ~31;
     const int RSo = (wout + 31) & ~31;
-    const int P = (int)mul32u(hout, wout);
-    const int STin = (int)mul32u(hin, RSi);
-    const int ST = (int)mul32u(hout, RSo);
-    const int bytes = (int)mul32u(cin, STin);
-    const int resident = bytes <= IN_MAX;
-    const int v_den = (int)mul32u(cin, RSi);
-    int rpb = imax(1, imin(PB_MAX / wout, IN_MAX / v_den));
-    if (k == 3) rpb = 1;
-    const int astep_nres = (int)mul32u(rpb, RSi);
-    const int pblk = (int)mul32u(rpb, wout);
-    const int padRSi = (int)mul32u(pad, RSi);
-    const int sRSi = (int)mul32u(stride, RSi);
+    // E9-v1.5 L3：以下常量改由驱动/描述符直供（args）。数值必须与原公式逐位一致（ARM/tb 同式）：
+    //   P=hout·wout; ST=hout·RSo; STin=hin·RSi; resident=(cin·STin)<=IN_MAX;
+    //   rpb=max(1,min(PB_MAX/wout, IN_MAX/(cin·RSi)))，k==3 时=1；pblk=rpb·wout;
+    //   lw=(rpb·RSi)>>5; sRn=stride·(RSi>>5); plane_words=hin·(RSi>>5); cinnw=cin·(RSi>>5)
+    const int padRSi = pad * RSi;
+    const int sRSi = stride * RSi;
     const int nw_row = RSi >> 5;
     const int wrb = RSo >> 3;
-    const int plane_words = (int)mul32u(hin, nw_row);     // 驻留：每 ic 平面字数
-    const int lw = astep_nres >> 5;                       // 非驻留 1x1：每 ic 平面块字数
     // M3：k 组数（与导出器 kg 一致）：k=1 → ceil(cin/4)；k=3 → cin·3（每 ic 平面 3 行）
     const int KG = (k == 3) ? (cin * 3) : ((cin + KP - 1) / KP);
     // 3x3 行基址增量用常量：iy·nw_row = oySnw + KR[ky]，oySnw = oy·stride·nw_row（行回卷 += sRn）
-    const int sRn = (int)mul32u(stride, nw_row);
+    // sRn = stride·nw_row 由描述符直供（L3）
     const int padnw = padRSi >> 5;                  // pad·nw_row
     const int KR0 = -padnw, KR1 = nw_row - padnw, KR2 = (nw_row << 1) - padnw;   // (ky − pad)·nw_row
     const int K = (k == 3) ? (cin * 9) : cin;
@@ -216,7 +299,6 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     int tP = 0;
     int tLST = 0;
     int kwbase = w_off >> 5;
-    const int cinnw = (int)mul32u(cin, nw_row);
     const int kwwords = KG * (LANES / 8);              // 每 tile 权重 256 位字数（8 lane/字）
     for (int t = 0; t < oc_tiles; t++) {
         int oyRSi = 0, oyRSo = 0, oyS = 0, oySRSi = 0, oySnw = 0;   // oySnw = oy·stride·nw_row（3x3 驻留行基址）
