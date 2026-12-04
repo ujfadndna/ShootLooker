@@ -379,6 +379,7 @@ void PlFull::pl_add_engine(const PlTensor& A, const PlTensor& B, const PlTensor&
 }
 
 void PlFull::glue(const uint8_t* op, int oplen) {
+    static const bool s_glue_arm = getenv("PLFULL_GLUE_ARM") != nullptr;   // =1 强制胶水回 ARM（调试/回退）
     const uint8_t* p = op;
     int kind = rd<int>(p);
     if (kind == 1) {           // add：反量化相加再量化（与模拟器同口径，rintf 半偶）
@@ -459,38 +460,34 @@ void PlFull::glue(const uint8_t* op, int oplen) {
                 continue;
             }
 #ifndef PLFULL_NATIVE_MOCK
-            if (ma || lsh) {                            // 引擎 mode=2：pl_requant 链逐行 requant 拷贝
-                // nwords 合同（12-04 二次定死）：64 位字数 = ceil(w/8)（引擎 mode 2 与 add 同构，
-                // 每迭代读 256 位字的 8B 槽、写一个 64 位字；256 位字语义的版本板上挂死）。
+            if ((ma || lsh) && !s_glue_arm) {           // 引擎 mode=2 多行：每段 1 次调用（S2d-1）
+                // 寄存器复用：cin=段通道数、hout=每通道行数、wout=源行距(256b 字)、k=目的行距(64b 字)、
+                // STin=源通道距(256b 字)、P=目的通道距(64b 字)、nwords=每行 64 位字数 ceil(w/8)。
                 const int nwrow = (w + 7) / 8;
-                for (int ch = 0; ch < sc; ch++)
-                    for (int r = 0; r < h; r++) {
-                        uint8_t* drow = po + ((size_t)(off + ch) * h + r) * O.rs;
-                        const uint8_t* srow = ps + (size_t)ch * S.h * S.rs + (size_t)r * S.rs;
-                        if (s_arena_cache) {            // 源由 PL conv 写入（无需 clean）；先清 dst 陈旧脏行
-                            PLF_CM(drow, (size_t)nwrow * 8);
-                        }
-                        ctrl[0x10 / 4] = (uint32_t)(ARENA_PA + act_base + S.addr +
-                                                    (size_t)ch * S.h * S.rs + (size_t)r * S.rs);
-                        ctrl[0x14 / 4] = 0;
-                        ctrl[0x28 / 4] = (uint32_t)(ARENA_PA + act_base + O.addr +
-                                                    (size_t)(off + ch) * h * O.rs + (size_t)r * O.rs);
-                        ctrl[0x2c / 4] = 0;
-                        ctrl[0x40 / 4] = 0;             // acc_mode
-                        ctrl[0xa0 / 4] = (uint32_t)sz;  // zp_in
-                        ctrl[0xc8 / 4] = 2;             // mode = concat requant
-                        ctrl[0xd0 / 4] = (uint32_t)nwrow;
-                        ctrl[0xd8 / 4] = (uint32_t)sz;  // za = zp_in
-                        ctrl[0xe8 / 4] = (uint32_t)ma;  // q31
-                        ctrl[0xf8 / 4] = (uint32_t)lsh; // shift
-                        ctrl[0x100 / 4] = (uint32_t)O.zp;
-                        ctrl[0] = 1;
-                        while (!(ctrl[0] & 2)) {}
-                        ctrl[0xc8 / 4] = 0;
-                        if (s_arena_cache) {            // dst 由 PL 写入 → invalidate 后 ARM 才能读
-                            PLF_CM(drow, (size_t)nwrow * 8);
-                        }
-                    }
+                const uint32_t dst_base = (uint32_t)(ARENA_PA + act_base + O.addr + (size_t)off * h * O.rs);
+                uint8_t* dseg = po + (size_t)off * h * O.rs;
+                if (s_arena_cache) PLF_CM(dseg, (size_t)sc * h * O.rs);   // 先清 dst 陈旧脏行
+                ctrl[0x10 / 4] = (uint32_t)(ARENA_PA + act_base + S.addr); ctrl[0x14 / 4] = 0;
+                ctrl[0x1c / 4] = ARENA_PA; ctrl[0x20 / 4] = 0;          // wp 防御性合法
+                ctrl[0x28 / 4] = dst_base; ctrl[0x2c / 4] = 0;
+                ctrl[0x40 / 4] = 0;                                     // acc_mode
+                ctrl[0xa0 / 4] = (uint32_t)sz;                          // zp_in（引擎 mode2 未用，同形）
+                ctrl[0xc8 / 4] = 2;                                     // mode = concat requant
+                ctrl[0xd0 / 4] = (uint32_t)nwrow;                       // 每行 64 位字数
+                ctrl[0xd8 / 4] = (uint32_t)sz;                          // za = zp_in
+                ctrl[0xe8 / 4] = (uint32_t)ma;                          // q31
+                ctrl[0xf8 / 4] = (uint32_t)lsh;                         // shift
+                ctrl[0x100 / 4] = (uint32_t)O.zp;
+                ctrl[0x48 / 4] = (uint32_t)sc;                          // cin = 段通道数
+                ctrl[0x68 / 4] = (uint32_t)h;                           // hout = 每通道行数
+                ctrl[0x70 / 4] = (uint32_t)(S.rs >> 5);                 // wout = 源行距 256b 字
+                ctrl[0x78 / 4] = (uint32_t)(O.rs >> 3);                 // k = 目的行距 64b 字
+                ctrl[0x118 / 4] = (uint32_t)(((size_t)S.h * S.rs) >> 5);// STin = 源通道距 256b 字
+                ctrl[0x108 / 4] = (uint32_t)(((size_t)h * O.rs) >> 3);  // P = 目的通道距 64b 字
+                ctrl[0] = 1;
+                while (!(ctrl[0] & 2)) {}
+                ctrl[0xc8 / 4] = 0;
+                if (s_arena_cache) PLF_CM(dseg, (size_t)sc * h * O.rs);   // dst invalidate
                 continue;
             }
 #endif
@@ -506,6 +503,7 @@ void PlFull::glue(const uint8_t* op, int oplen) {
                     }
         }
     } else if (kind == 3) {    // maxpool k5 s1 p2，补边用 -128（等价于 fp32 的 -inf）
+        // R3-slim（12-04）：引擎 mode=3 已删（面积门 59628→42000），maxpool 只走下面 ARM 路径。
         int s = rd<int>(p), o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         int k = rd<int>(p), st = rd<int>(p), pd = rd<int>(p);
         const PlTensor& S = tens[s]; const PlTensor& O = tens[o];
@@ -612,6 +610,7 @@ void PlFull::glue(const uint8_t* op, int oplen) {
                     po[(ch * h + r) * O.rs + q] = (uint8_t)best;
                 }
     } else if (kind == 4) {    // resize 最近邻 ×2
+        // R3-slim（12-04）：引擎 mode=4 已删（面积门 59628→42000），resize 只走下面 ARM 路径。
         int s = rd<int>(p), o = rd<int>(p), c = rd<int>(p), h = rd<int>(p), w = rd<int>(p);
         const PlTensor& S = tens[s]; const PlTensor& O = tens[o];
         const uint8_t* ps = tp(s); uint8_t* po = tp(o);

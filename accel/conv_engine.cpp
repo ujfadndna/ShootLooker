@@ -110,6 +110,16 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 #pragma HLS INTERFACE s_axilite port=cinnw        bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=resident     bundle=ctrl
 #pragma HLS INTERFACE s_axilite port=return   bundle=ctrl
+// R3-slim（12-04）pl_requant 共享实验（三配置 csynth 实测，报告见 build/csynth_slim*.log）：
+//  · 无 pragma（B）：mode2 8 份 FU + drain 4 份 pl_requant_1 = 12 份，instance LUT 33584，mode2 II=1；
+//  · INLINE off + ALLOCATION limit=4（A）：mode2 4 份（limit 封顶）+ drain 4 份 = 8 份，27576，mode2 II=2；
+//  · limit=1（采用）：mode2 1 份（II=8，concat 每帧 ~39 段、吞吐损失数 ms 级，无合同）+ drain 4 份
+//    （II=1 合同不受限——2020.2 对改名副本 pl_requant_1 不受 instances=pl_requant 伞限制，见报告）。
+// 寄存器调用合同（pl_requant 数值语义）逐位不变：INLINE off / ALLOCATION 只改硬件共享，csim 已证。
+// （INLINE off 位于 pl_requant.h 函数体内。）
+#pragma HLS ALLOCATION function instances=pl_requant limit=1
+#pragma HLS ALLOCATION function instances=mul32u limit=1
+#pragma HLS ALLOCATION function instances=mul32u limit=1
     // ---- M4c：elementwise add（mode=1）。a/b 行主序 int8 张量同形（rs 对齐 32B），每字 32 元素。
     // a 走 gmem0（in 基址寄存器 = a 地址）、b 走 gmem1（wp 基址 = b 地址）、out 走 gmem2——驱动按算子写基址即可。
     // 独立 64 位整数路径，不碰 w/lb/acc；每字 8 组 × 4 元素。
@@ -170,83 +180,43 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     // 与 W 侧按 g 环尾排队的 4 拍不匹配（HP 口 AXI 协议违例即永久卡死）；2020.2 cosim 被
     // 双口 m_axi 束 depth=0 的工具 bug 挡住（gmem0 的 in/acc_buf），波形无法取证，故改形状绕开。
     else if (mode == 2) {
-        // v4（12-04）：计算形状=v2 同源（II=1 流水，串行 requant，DSP 最省），写形状=v3（每迭代
-        // 单拍写一个 64 位字，与 add 同构——4×64 突发写形状板上挂死）。nwords=64 位字数。
-        // in[wi] 每 4 迭代重复读同一 256 位字（读放大 4×，AXI 读带宽富余无碍）。
-        for (int i = 0; i < nwords; i++) {
-            const int wi = i >> 2, lane = i & 3;
-            ap_uint<256> w256 = in[wi];
-            ap_uint<64> ow = 0;
-            for (int g = 0; g < 8; g++) {
+        // v5（收尾计划 S2d-1）：多行一次调用——驱动每 concat 段 1 次而非每行 1 次（61,440 次/帧的
+        // 寄存器写+握手开销砍到 39 次）。寄存器复用（无签名变更）：cin=段通道数 sc、hout=每通道
+        // 行数 h、wout=源行距(256b 字=rs/32)、k=目的行距(64b 字=rs/8)、STin=源通道距(256b 字)、
+        // P=目的通道距(64b 字)、nwords=每行 64 位字数 ceil(w/8)；za/zb/Ma/ls/zo 同 v4b。
+        // 行缓冲 rbuf 消 4× 读放大；写形状=单拍一字（法则 2）。za/ls 同 v4b（串行 requant）。
+        const int rwords = wout;                          // 源行实际字数（=rs/32；行内字节 ≤ wout*4 ≥ nwords）
+        ap_uint<256> rbuf[16];
+#pragma HLS BIND_STORAGE variable=rbuf type=ram_2p impl=bram
+        ap_uint<256>* src = in;
+        ap_uint<64>* dst = out;
+        for (int ch = 0; ch < cin; ch++) {
+            for (int r = 0; r < hout; r++) {
+                for (int j = 0; j < rwords; j++) {
 #pragma HLS PIPELINE II=1
-                const int e = lane * 8 + g;   // 本 lane 的 8 字节之一（每步 1 字节）
-                const ap_int<9> da = (ap_int<9>)((ap_int<8>)w256.range(e * 8 + 7, e * 8)) - (ap_int<9>)za;
-                ow = (ow >> 8) | ((ap_uint<64>)((ap_uint<8>)pl_requant(da, 0, Ma, ls, zo)) << 56);
-            }
-            out[i] = ow;
-        }
-        return;
-    }
-    // ---- E9-v1.5 S2（mode 3）：maxpool k×k s p（SPPF 口径 k5 s1 p2）。纯整数：补边 −128（int 域
-    // −inf），窗口取 max（比较无舍入 → 与 pl_rtl_sim._maxpool 逐位天然一致）。寄存器映射（复用
-    // add 的 0xd8..0x100 空位）：za=c 通道数、zb=h 输入高、Ma=w 输入宽、Mb=k、ls=stride、zo=pad。
-    // out 尺寸 = h+2p−k+1（行主序，rs_out 由 wout 派生：引擎内 mask 对齐即可）。
-    // S2b 才启用（ENGINE_MODE_34 显式定义）：①uint8_t 字节指针访问过不了 HLS 前端（214-124 实锤，
-    // GCC 靠 ap_int.h 传递引入 cstdint 掩盖）；②m_axi 指针按字节粒度访问 = 32B 读放大，待按
-    // mode 2 的 256 位字范式重设计；③csim 向量未盖（向量只含 conv 层）。位流只装已验证面。
-#ifdef ENGINE_MODE_34
-    else if (mode == 3) {
-        const int C_ = za, H_ = zb, W_ = Ma, K_ = Mb, S_ = ls, PD_ = zo;
-        const int RSi3 = (W_ + 31) & ~31;                 // 输入行字节对齐
-        const int RSo3 = ((W_ + 2 * PD_ - K_ + 1) + 31) & ~31;
-        const int HO3 = H_ + 2 * PD_ - K_ + 1, WO3 = W_ + 2 * PD_ - K_ + 1;
-        const int nw_in = RSi3 >> 5;                      // 输入行 256 位字数
-        for (int ic = 0; ic < C_; ic++) {
-            const uint8_t* plane = (const uint8_t*)in + (size_t)ic * H_ * RSi3;
-            uint8_t* oplane = (uint8_t*)out + (size_t)ic * HO3 * RSo3;
-            for (int oy = 0; oy < HO3; oy++) {
-                for (int ox = 0; ox < WO3; ox++) {
+                    rbuf[j] = src[j];
+                }
+                for (int i = 0; i < nwords; i++) {
 #pragma HLS PIPELINE II=1
-                    int m = -128;
-                    for (int ky = 0; ky < K_; ky++) {
-                        const int iy = oy * S_ + ky - PD_;
-                        if (iy < 0 || iy >= H_) continue;
-                        for (int kx = 0; kx < K_; kx++) {
-                            const int ix = ox * S_ + kx - PD_;
-                            if (ix < 0 || ix >= W_) continue;
-                            const int v = (int)(int8_t)plane[iy * RSi3 + ix];
-                            if (v > m) m = v;
-                        }
+                    const ap_uint<256> w256 = rbuf[i >> 2];
+                    const int lane = i & 3;
+                    ap_uint<64> ow = 0;
+                    for (int g = 0; g < 8; g++) {
+#pragma HLS UNROLL
+                        const int e = lane * 8 + g;
+                        const ap_int<9> da = (ap_int<9>)((ap_int<8>)w256.range(e * 8 + 7, e * 8)) - (ap_int<9>)za;
+                        ow = (ow >> 8) | ((ap_uint<64>)((ap_uint<8>)pl_requant(da, 0, Ma, ls, zo)) << 56);
                     }
-                    oplane[oy * RSo3 + ox] = (uint8_t)m;
+                    dst[i] = ow;
                 }
+                src += wout;
+                dst += k;
             }
+            src += STin - hout * wout;
+            dst += P - hout * k;
         }
         return;
     }
-    // ---- E9-v1.5 S2（mode 4）：resize nearest ×2（h/w 各倍增，字节复制，纯整数千位一致）。
-    // 寄存器映射：za=c、zb=h_in、Ma=w_in。out = 2h×2w，行主序 rs_out = (2·w_in 对齐 32)。
-    else if (mode == 4) {
-        const int C_ = za, H_ = zb, W_ = Ma;
-        const int RSi4 = (W_ + 31) & ~31;
-        const int RSo4 = ((W_ * 2) + 31) & ~31;
-        for (int ic = 0; ic < C_; ic++) {
-            const uint8_t* plane = (const uint8_t*)in + (size_t)ic * H_ * RSi4;
-            uint8_t* oplane = (uint8_t*)out + (size_t)ic * (H_ * 2) * RSo4;
-            for (int r = 0; r < H_; r++) {
-                for (int q = 0; q < W_; q++) {
-#pragma HLS PIPELINE II=1
-                    const uint8_t b = plane[r * RSi4 + q];
-                    oplane[(r * 2) * RSo4 + q * 2] = b;
-                    oplane[(r * 2) * RSo4 + q * 2 + 1] = b;
-                    oplane[(r * 2 + 1) * RSo4 + q * 2] = b;
-                    oplane[(r * 2 + 1) * RSo4 + q * 2 + 1] = b;
-                }
-            }
-        }
-        return;
-    }
-#endif  // ENGINE_MODE_34
     // 权重：每 lane 一个 32 位字宽 BRAM（512×32），4 个连续 k 打包；存无符号偏置 w' = w + 128
     ap_uint<32> w[LANES][K_MAX / KP];
 #pragma HLS ARRAY_PARTITION variable=w complete dim=1
