@@ -631,7 +631,7 @@ def write_spec(out_dir, rep, configs, meta, table):
     A("- 乘法：32×32→64 有符号（RTL 两拍 DSP，pl_mul64 同款）；中间累加 int64（RTL 64bit）。")
     A("- 舍入三定律（全设计唯一口径，来自 pl_requant.h L32-59，模拟器逐位复刻+自检）：")
     A("  1. SRDHM：num = ab + (ab≥0 ? 2^30 : 1−2^30)，|num|>>31（算术移）后按 num 符号取反 → 半值远离零、负数近零向零截断；")
-    A("  2. RoundingDivideByPOT：rem = h & (2^rs−1)，thr = 2^(rs−1) + (h<0)，rem > thr 才进位（严格大于）；")
+    A("  2. RoundingDivideByPOT（gemmlowp 原版）：mask = 2^rs−1；rem = h & mask；thr = (mask>>1) + (h<0 ? 1 : 0)（正数 2^(rs−1)−1、负数 2^(rs−1)）；rem > thr 才进位（严格大于）；")
     A("  3. 左移 int32 饱和；最终 int8 clamp [−128,127]。")
     A("- 整数除法（仅 DFL softmax 归一化一处）：64bit 半值向上 (num·2^k + den//2)//den；RTL 用恢复余数除法器。")
     A("- 移位一律算术右移（floor）；与 float golden 半偶舍入的差 ≤ 最低位，量级见 §7 实测。")
