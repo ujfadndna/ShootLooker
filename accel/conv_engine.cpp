@@ -180,25 +180,21 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     // 与 W 侧按 g 环尾排队的 4 拍不匹配（HP 口 AXI 协议违例即永久卡死）；2020.2 cosim 被
     // 双口 m_axi 束 depth=0 的工具 bug 挡住（gmem0 的 in/acc_buf），波形无法取证，故改形状绕开。
     else if (mode == 2) {
-        // v5（收尾计划 S2d-1）：多行一次调用——驱动每 concat 段 1 次而非每行 1 次（61,440 次/帧的
+        // v6（收尾计划 S2d-1）：多行一次调用——驱动每 concat 段 1 次而非每行 1 次（61,440 次/帧的
         // 寄存器写+握手开销砍到 39 次）。寄存器复用（无签名变更）：cin=段通道数 sc、hout=每通道
         // 行数 h、wout=源行距(256b 字=rs/32)、k=目的行距(64b 字=rs/8)、STin=源通道距(256b 字)、
         // P=目的通道距(64b 字)、nwords=每行 64 位字数 ceil(w/8)；za/zb/Ma/ls/zo 同 v4b。
-        // 行缓冲 rbuf 消 4× 读放大；写形状=单拍一字（法则 2）。za/ls 同 v4b（串行 requant）。
-        const int rwords = wout;                          // 源行实际字数（=rs/32；行内字节 ≤ wout*4 ≥ nwords）
-        ap_uint<256> rbuf[16];
-#pragma HLS BIND_STORAGE variable=rbuf type=ram_2p impl=bram
+        // 读形态=v4b 板上已验证款：直读 in[]（同一 256b 字重复读 ≤4 次，4× 读放大在
+        // 359MB/s 带宽下无碍）——不用行缓冲：rbuf BRAM 两段式在板上出 Stage A/B 跨 BRAM
+        // 读-写竞态（csim 建模不了，探针 dump 与全网 out0 双实锤），v4b 直读款无此风险。
+        // 写形状=单拍一字（法则 2）。za/ls 同 v4b（串行 requant）。
         ap_uint<256>* src = in;
         ap_uint<64>* dst = out;
         for (int ch = 0; ch < cin; ch++) {
             for (int r = 0; r < hout; r++) {
-                for (int j = 0; j < rwords; j++) {
-#pragma HLS PIPELINE II=1
-                    rbuf[j] = src[j];
-                }
                 for (int i = 0; i < nwords; i++) {
 #pragma HLS PIPELINE II=1
-                    const ap_uint<256> w256 = rbuf[i >> 2];
+                    const ap_uint<256> w256 = src[i >> 2];
                     const int lane = i & 3;
                     ap_uint<64> ow = 0;
                     for (int g = 0; g < 8; g++) {

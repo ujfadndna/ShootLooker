@@ -378,8 +378,28 @@ void PlFull::pl_add_engine(const PlTensor& A, const PlTensor& B, const PlTensor&
 #endif
 }
 
+#ifndef PLFULL_NATIVE_MOCK
+unsigned int plfull_crc32(const unsigned char* p, size_t n) {   // 板端 seg 定位用（标准 CRC32，zlib 同形）
+    static unsigned int tab[256];
+    static int init = 0;
+    if (!init) {
+        for (unsigned int i = 0; i < 256; i++) {
+            unsigned int c = i;
+            for (int j = 0; j < 8; j++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            tab[i] = c;
+        }
+        init = 1;
+    }
+    unsigned int c = 0xFFFFFFFFu;
+    for (size_t k = 0; k < n; k++) c = tab[(c ^ p[k]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+#endif
+
 void PlFull::glue(const uint8_t* op, int oplen) {
     static const bool s_glue_arm = getenv("PLFULL_GLUE_ARM") != nullptr;   // =1 强制胶水回 ARM（调试/回退）
+    static const bool s_seglog = getenv("PLFULL_SEGLOG") != nullptr;       // =1 逐段 dump（定位分叉段）
+    static const char* s_seglog_dir = getenv("PLFULL_SEGLOG") ? getenv("PLFULL_SEGLOG") : "";
     const uint8_t* p = op;
     int kind = rd<int>(p);
     if (kind == 1) {           // add：反量化相加再量化（与模拟器同口径，rintf 半偶）
@@ -488,6 +508,16 @@ void PlFull::glue(const uint8_t* op, int oplen) {
                 while (!(ctrl[0] & 2)) {}
                 ctrl[0xc8 / 4] = 0;
                 if (s_arena_cache) PLF_CM(dseg, (size_t)sc * h * O.rs);   // dst invalidate
+                if (s_seglog) {                     // PLFULL_SEGLOG=<dir>：逐段 dump+ crc（定位分叉段）
+                    static int segseq = 0;
+                    char path[160];
+                    snprintf(path, sizeof(path), "%s/seg_%03d_off%d.bin", s_seglog_dir, segseq, off);
+                    FILE* d = fopen(path, "wb");
+                    if (d) { fwrite(dseg, 1, (size_t)sc * h * O.rs, d); fclose(d); }
+                    printf("SEGDUMP seq=%d off=%d crc=%08x bytes=%d\n", segseq, off,
+                           plfull_crc32((const unsigned char*)dseg, (size_t)sc * h * O.rs), (int)(sc * h * O.rs));
+                    segseq++;
+                }
                 continue;
             }
 #endif
@@ -964,6 +994,7 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
     // 仪器（12-02 M4 复盘）：PLFULL_OPTIME=1 → 逐算子打印胶水耗时 + 按 kind 汇总（add=1 concat=2 maxpool=3 resize=4），
     // 用来回答"glue 52 ms 花在哪"（之前只有 glue 总计时，add 上 PL 的收益只能靠减法猜）。
     static const bool optime = getenv("PLFULL_OPTIME") != nullptr;
+    static const bool opcrc = getenv("PLFULL_OPCRC") != nullptr;
     double kind_ms[8] = {0};
     for (size_t i = 0; i < ops.size(); i++) {
         const uint8_t* op = ops[i].data();
@@ -981,6 +1012,19 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
             double d = now_ms() - a;
             kind_ms[kind] += d;
             printf("OP %zu kind %d %.2f ms\n", i, kind, d);
+        }
+        if (opcrc) {                                    // PLFULL_OPCRC=1：逐算子输出张量 CRC（与 sim_seglog 同口径）
+            int otid = -1;
+            if (kind == 0) { int ci2; memcpy(&ci2, op + 4, 4); otid = convs[ci2].out_tid; }
+            else if (kind == 1) memcpy(&otid, op + 12, 4);
+            else memcpy(&otid, op + 8, 4);              // kind 2/3/4: out 都在偏移 8
+            if (otid >= 0) {
+                const PlTensor& T = tens[otid];
+                unsigned int c = plfull_crc32(arena + act_base + T.addr, (size_t)T.c * T.pstride);
+                fprintf(stderr, "OPCRC %zu tid=%d crc=%08x\n", i, otid, c);
+            } else {
+                fprintf(stderr, "OPCRC %zu otid=%d BAD\n", i, otid);
+            }
         }
 #ifdef PLFULL_NATIVE_MOCK
         // 逐算子 CRC 对比模拟器，定位首个分叉算子（window = act 区 + 尾部补零到 arena 顶）
