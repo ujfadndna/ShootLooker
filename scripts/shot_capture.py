@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "host")
+sys.path.insert(0, "tools/host")
 import protocol
 
 ap = argparse.ArgumentParser()

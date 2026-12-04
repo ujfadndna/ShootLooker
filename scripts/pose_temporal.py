@@ -3,7 +3,7 @@
 """E10：姿态序列时序质量评测（门 8 的两把尺）。
 
 输入：JSONL，每行一个 pose_live IRYR 载荷（{"boxes": [[x1,y1,x2,y2,conf,cls, 17×(kx,ky,v)...], ...], ...}），
-     由 `python host/pose_view.py --save-jsonl out/seq.jsonl` 采集生成。
+     由 `python tools/host/pose_view.py --save-jsonl out/seq.jsonl` 采集生成。
 指标：
   1) Accel——加速度误差（Kanazawa 2019 / SmoothNet 口径）：‖p[t+1]−2p[t]+p[t−1]‖，对每帧每关键点
      （可见 v>0.5）取均值，单位 px/帧²；3D 文献用 mm/帧²，2D 用 px/帧²。

@@ -3,14 +3,14 @@
 
 背景：frames_dir 给定时加载 u{u:06d}.rgb（320×320×3 原始 RGB，模型输入）最近邻 ×2；
 否则黑底。原图 640×480 坐标 → 画布：canvas_x = x，canvas_y = y + 80
-（letterbox r=0.5、padh=40，内容占画布第 80..560 行）。边/配色常量与 host/pose_view.py 同值
+（letterbox r=0.5、padh=40，内容占画布第 80..560 行）。边/配色常量与 tools/host/pose_view.py 同值
 （拷贝自那里，不 import host 代码）。中文/° 在 cv2 默认字体里渲染不了，面板文字用 ASCII。
 """
 from pathlib import Path
 
 import cv2
 import numpy as np
-# 与 host/pose_view.py 同值：19 条边（YOLO-pose 标准），层级 0=躯干框 1=四肢 2=头颈
+# 与 tools/host/pose_view.py 同值：19 条边（YOLO-pose 标准），层级 0=躯干框 1=四肢 2=头颈
 EDGES = [
     (5, 6, 0), (11, 12, 0), (5, 11, 0), (6, 12, 0),
     (5, 7, 1), (7, 9, 1), (6, 8, 1), (8, 10, 1),
