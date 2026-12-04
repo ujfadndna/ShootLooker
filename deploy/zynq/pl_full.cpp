@@ -30,6 +30,7 @@ const char* plfull_dump_path = "";
 // acc_buf 只被引擎读写，但为防陈旧脏行被逐出覆盖引擎写入，acc_mode≠0 时启动前也 clean 一次。
 static int s_fd_nc = -1;            // cache 模式的 /dev/mem fd（无 O_SYNC）
 static bool s_arena_cache = false;  // 当前是否可缓存映射
+static int s_segseq = 0;            // PLFULL_SEGLOG 段序号：每帧从 0 起（dump 目录只保留最近一帧）
 #define PLF_CM(p, n) do { if (s_arena_cache && (n) > 0) __builtin___clear_cache((char*)(p), (char*)(p) + (n)); } while (0)
 
 static double now_ms() {
@@ -509,14 +510,13 @@ void PlFull::glue(const uint8_t* op, int oplen) {
                 ctrl[0xc8 / 4] = 0;
                 if (s_arena_cache) PLF_CM(dseg, (size_t)sc * h * O.rs);   // dst invalidate
                 if (s_seglog) {                     // PLFULL_SEGLOG=<dir>：逐段 dump+ crc（定位分叉段）
-                    static int segseq = 0;
                     char path[160];
-                    snprintf(path, sizeof(path), "%s/seg_%03d_off%d.bin", s_seglog_dir, segseq, off);
+                    snprintf(path, sizeof(path), "%s/seg_%03d_off%d.bin", s_seglog_dir, s_segseq, off);
                     FILE* d = fopen(path, "wb");
                     if (d) { fwrite(dseg, 1, (size_t)sc * h * O.rs, d); fclose(d); }
-                    printf("SEGDUMP seq=%d off=%d crc=%08x bytes=%d\n", segseq, off,
+                    printf("SEGDUMP seq=%d off=%d crc=%08x bytes=%d\n", s_segseq, off,
                            plfull_crc32((const unsigned char*)dseg, (size_t)sc * h * O.rs), (int)(sc * h * O.rs));
-                    segseq++;
+                    s_segseq++;
                 }
                 continue;
             }
@@ -927,6 +927,7 @@ void PlFull::tail_pose(float* out0) {
 bool PlFull::run(const uint8_t* rgb, float* out0) {
     if (!arena) { err = "not init"; return false; }
     conv_ms = glue_ms = tail_ms = quant_ms = 0; conv_calls = 0;
+    s_segseq = 0;
     double t0 = now_ms();
     const PlTensor& I = tens[input_tid];
     uint8_t* pi = tp(input_tid);
@@ -1013,15 +1014,27 @@ bool PlFull::run(const uint8_t* rgb, float* out0) {
             kind_ms[kind] += d;
             printf("OP %zu kind %d %.2f ms\n", i, kind, d);
         }
-        if (opcrc) {                                    // PLFULL_OPCRC=1：逐算子输出张量 CRC（与 sim_seglog 同口径）
-            int otid = -1;
-            if (kind == 0) { int ci2; memcpy(&ci2, op + 4, 4); otid = convs[ci2].out_tid; }
+        if (opcrc) {                                    // PLFULL_OPCRC=1：逐算子输出张量 CRC（与 pl_rtl_sim crc_log 同口径）
+            int otid = -1, ci2 = -1;
+            if (kind == 0) { memcpy(&ci2, op + 4, 4); otid = convs[ci2].out_tid; }
             else if (kind == 1) memcpy(&otid, op + 12, 4);
-            else memcpy(&otid, op + 8, 4);              // kind 2/3/4: out 都在偏移 8
-            if (otid >= 0) {
+            else if (kind == 2) memcpy(&otid, op + 4, 4);  // concat 记录是 kind,out,c,h,w → out 在偏移 4（曾误读偏移 8=通道数）
+            else memcpy(&otid, op + 8, 4);                 // kind 3/4: out 在偏移 8
+            if (kind == 0 && convs[ci2].acc_mode == 1) {   // 拆分卷积前半段只写 acc_buf，输出张量仍是半成品 → 不比
+                fprintf(stderr, "OPCRC %zu tid=%d skip=acc1\n", i, otid);
+            } else if (otid >= 0 && otid < (int)tens.size()) {
                 const PlTensor& T = tens[otid];
                 unsigned int c = plfull_crc32(arena + act_base + T.addr, (size_t)T.c * T.pstride);
-                fprintf(stderr, "OPCRC %zu tid=%d crc=%08x\n", i, otid, c);
+                // 数据区指纹 dcrc：逐行只取前 w 字节（整块指纹含行填充——add 引擎整块算、arena 地址复用会把
+                // 填充差异传给后续张量，板上≠模拟器属正常；定位真分叉看 dcrc）
+                static std::vector<uint8_t> dbuf;
+                dbuf.clear();
+                for (int ch = 0; ch < T.c; ch++)
+                    for (int r = 0; r < T.h; r++)
+                        dbuf.insert(dbuf.end(), arena + act_base + T.addr + (size_t)ch * T.pstride + (size_t)r * T.rs,
+                                    arena + act_base + T.addr + (size_t)ch * T.pstride + (size_t)r * T.rs + T.w);
+                unsigned int dc = plfull_crc32(dbuf.data(), dbuf.size());
+                fprintf(stderr, "OPCRC %zu tid=%d crc=%08x dcrc=%08x\n", i, otid, c, dc);
             } else {
                 fprintf(stderr, "OPCRC %zu otid=%d BAD\n", i, otid);
             }

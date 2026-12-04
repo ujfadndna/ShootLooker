@@ -6,6 +6,7 @@
 #include <vector>
 #include <fstream>
 #include <sstream>
+#include <sys/stat.h>
 #include "pl_full.h"
 
 int main(int argc, char** argv) {
@@ -13,6 +14,11 @@ int main(int argc, char** argv) {
     PlFull pf;
     if (!pf.init(argv[1], argv[2])) { printf("INIT_FAIL %s\n", pf.err.c_str()); return 1; }
     printf("INIT_OK convs=%zu ops=%zu\n", pf.n_convs(), pf.n_ops());
+    {   // 可执行文件指纹：旧 exe 撞新位流会静默出错（12-04 排障），console 必须能对上构建
+        struct stat st;
+        if (stat("/proc/self/exe", &st) == 0)
+            printf("EXE size=%ld mtime_epoch=%ld\n", (long)st.st_size, (long)st.st_mtime);
+    }
     std::ifstream mf(std::string(argv[3]) + "/manifest.txt");
     std::string line;
     int n = 0, fail = 0;

@@ -409,13 +409,18 @@ def concat_int(sim, op):
         out[p["off"]:p["off"] + p["c"]] = pl_requant_np(src, -int(p["zp"]), q31, shift, zo)
 
 
-def run_pipeline(sim, x, concat_impl, oplog=None):
-    """PlSim 逐算子跑法，仅 concat 可换成浮点/整数两种实现（其余与引擎/板端同构）。"""
+def run_pipeline(sim, x, concat_impl, oplog=None, crc_log=None):
+    """PlSim 逐算子跑法，仅 concat 可换成浮点/整数两种实现（其余与引擎/板端同构）。
+    crc_log（list）→ 每个算子（含 conv）执行后追加 (tid, crc32)：块 = arena[addr : addr+c·pstride]
+    含行填充，tid = 张量名按字母序编号——与板端 PLFULL_OPCRC 输出同口径，可逐行 diff。"""
     m = sim.tm[sim.t["input"]]
     q = np.clip(np.round(x[0] / m["scale"]) + m["zp"], -128, 127).astype(np.int8)
     sim.view(sim.t["input"])[:] = q
     sim.partial = {}
     glue_kinds = ("add", "concat", "maxpool", "resize")
+    tid_of = None
+    if crc_log is not None:
+        tid_of = {n: i for i, n in enumerate(sorted(sim.tm.keys()))}
     for op in sim.t["ops"]:
         kind = op["op"]
         if kind == "conv":
@@ -432,6 +437,18 @@ def run_pipeline(sim, x, concat_impl, oplog=None):
             raise ValueError(f"unknown op {kind}")
         if oplog is not None and kind in glue_kinds:
             oplog.append((op["op"], op["name"], sim.view(op["out"]).copy()))
+        if crc_log is not None:
+            name = sim.t["convs"][op["param"]]["out"] if kind == "conv" else op["out"]
+            mt = sim.tm[name]
+            rs = mt.get("rs", mt["w"])
+            ps = mt.get("pstride", mt["h"] * rs)
+            if kind == "conv" and sim.t["convs"][op["param"]].get("acc_mode", 0) == 1:
+                crc_log.append((tid_of[name], None, None))     # 拆分卷积前半段：输出张量半成品，板端同样跳过
+                continue
+            blk = sim.arena[mt["addr"]:mt["addr"] + mt["c"] * ps]
+            data = np.ascontiguousarray(sim.view(name))      # (c,h,w) 去填充 = 板端逐行拼前 w 字节同序
+            crc_log.append((tid_of[name], zlib.crc32(np.ascontiguousarray(blk).tobytes()) & 0xFFFFFFFF,
+                            zlib.crc32(data.tobytes()) & 0xFFFFFFFF))
     return {h: sim.view(h).copy() for h in sim.t["head_outputs"]}
 
 
@@ -501,11 +518,9 @@ def run_compare(args, out_dir, dump_int_dir=None):
     for ci, (stem, W, H, x) in enumerate(cases):
         t0 = time.time()
         log_f, log_i = [], []
-        crc_i = []      # S2e 板端对拍：整数路径逐算子 CRC32（zlib IEEE，同 plfull_crc32）
+        crc_i = []      # S2e 板端对拍：整数路径逐算子 CRC32（全部算子、含行填充块，同 plfull_crc32 口径）
         heads_f = run_pipeline(sim_f, x, concat_float_board, log_f)
-        heads_i = run_pipeline(sim_i, x, concat_int, log_i)
-        for (kind, name, ai) in log_i:
-            crc_i.append(zlib.crc32(np.ascontiguousarray(ai.astype(np.int8)).tobytes()) & 0xFFFFFFFF)
+        heads_i = run_pipeline(sim_i, x, concat_int, log_i, crc_i)
         # 胶水逐算子码差（LSB；含传导——两 arena 自首个分叉 concat 后全链路可差）
         op_diffs = []
         for (kind, name, af), (_, _, ai) in zip(log_f, log_i):
@@ -547,11 +562,14 @@ def run_compare(args, out_dir, dump_int_dir=None):
                 # S2e 上板对拍参照：整数全路径 out0（[56,2100] float64 → float32 逐位同板端口径）
                 dump_int_dir.mkdir(parents=True, exist_ok=True)
                 np.save(dump_int_dir / f"{stem}.out0.inte.npy", out_e.astype(np.float32)[None])
-                # 逐算子 CRC32（zlib IEEE = plfull_crc32 同款）→ 板端 test_pl_full 逐算子 CRC 1:1 对拍
+                # 逐算子 CRC32 → 与板端 PLFULL_OPCRC=1 的 stderr 逐行同格式（"OPCRC i tid=T crc=C dcrc=D"）
+                # crc 含行填充（add 引擎整块算、地址复用会传导填充差异 → 板上≠模拟器属正常）；dcrc 只算数据区。
                 with open(dump_int_dir / f"{stem}.opcrc.txt", "w") as f:
-                    for oi, (kind, name, ai) in enumerate(log_i):
-                        crc = zlib.crc32(np.ascontiguousarray(ai.astype(np.int8)).tobytes()) & 0xFFFFFFFF
-                        f.write("OP %d kind %s crc %08x name %s\n" % (oi, kind, crc, name))
+                    for oi, (tid, crc, dcrc) in enumerate(crc_i):
+                        if crc is None:
+                            f.write("OPCRC %d tid=%d skip=acc1\n" % (oi, tid))
+                        else:
+                            f.write("OPCRC %d tid=%d crc=%08x dcrc=%08x\n" % (oi, tid, crc, dcrc))
         res_cases[stem] = case_res
         print(f"  [{ci+1}/{len(cases)}] {stem} glue_ops>0={len(op_diffs)} "
               f"head_diff={head_diff} E32 tail_only={case_res['E32']['tail_only']['max']:.3e} "

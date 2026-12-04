@@ -143,3 +143,17 @@ mmap arena 16MB 成功、基址（+0）写入 ✓ 正常、**写入 arena+4.58MB
 **下一块**：S2b mode 3/4（maxpool/resize）→ S2c（mode 5 量化+尾段融合）→ S2d（sequencer+中断）→ S2e（mux 瘦身+四道门+上板）。
 幸存证据：run12 全日志 `build/net_build_v15_l3_run2.log`（UTIL_GATE LUT=38872/BRAM 83/DSP 175、
 WNS +0.186288）、synth 检查点 dcp 及其 sha256 记录 `build/v15_l3_synth_dcp_sha.txt`。
+
+## ✅ S2d-1 门 5 闭环 + "数据错乱"破案（2026-12-05 凌晨）
+
+详见 `docs/proof/2026-12-05-s2d1-gate5-stale-exe.md`。要点：
+
+1. **slim7 位流 + R3-slim 驱动 = 门 5 PASS**（10 例 out0 vs `inte.npy` 最大 4.88e-04，与 v4d 逐位相同；
+   10 例×102 算子数据区指纹 0 不一致）。
+2. 12-04 晚的 FAIL（218–322）= **板测用了 18:22 的旧 exe**（驱动取自 17:52 源码，kind 3/4 仍引擎直调）撞上
+   无 mode 3/4 的 slim 位流 → 引擎把 mode=3/4 当卷积跑。17:52 源码快照重编复刻，10 例 out0 与当时失败输出 md5 逐个相同。
+3. 纠正：maxpool ARM 实为 13.5ms / resize 5.8ms（1.72/2.76 是假卷积耗时）；整帧 **298ms**（非 284）；
+   concat 多行引擎 **50ms**，S2d-1 性能门（≤12ms）**未达**——下一块=Stage B 跨行平铺化。
+4. 防复发：`test_pl_full` 启动打印 EXE 指纹；opcrc 修正偏移并加数据区指纹；seglog 每帧重置；
+   `sim_seglog.py` 重写为对拍器；`pl_rtl_sim.run_pipeline(crc_log=…)` 全算子同口径。
+   待办（下个位流）：引擎对未知 mode 空返回。

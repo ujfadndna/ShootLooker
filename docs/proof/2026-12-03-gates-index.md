@@ -27,3 +27,11 @@
 - **E5 QAT 条款已触发**（≥96px OKS int8 0.694<0.70 且相对 fp32 掉 4 pt）：室内域判定（E10）前维持 visbench52 校准；若室内也 <0.70 → `quantize=8` QAT。
 - **v2 RTL 触发条件**：E9 软件侧压榨后整帧仍 >240 ms，则携剖面数字提 v2（深度可分离进引擎 / 胶水上 PL / 提频）。
 - 精度主矛盾 = 320 输入 + COCO 权重零样本（FP32 在 COCO300 真值 ≥96px OKS 也仅 0.691），对策按序：室内域实测 → 输入升档 → 域内微调。
+
+## 2026-12-05 增补：门 5（S2d-1 多行 mode 2，slim7 位流）
+
+| 项 | 判定 | 关键数字 | 证据 |
+|---|---|---|---|
+| 门 5 数值（mode 2 多行） | **PASS** | 10 例 out0 vs 整数黄金 max 4.88e-04（≤1e-3），== v4d 逐位；10×102 算子数据区指纹 0 不一致 | `docs/proof/2026-12-05-s2d1-gate5-stale-exe.md`、`build/board_r6_opcrc.log` |
+| 门 6 速度（当前态） | 298 ms（3.34 fps），仍未达 ≤240 | quant 14.1 / conv 159.2 / glue 79.6（concat 50 引擎、add 10.2、maxpool 13.5 ARM、resize 5.8 ARM）/ tail 46.3 | `build/board_r3_console.log` |
+| 12-04 晚"数据错乱" | 已破案：旧 exe 撞新位流，非 bug | 复刻二进制输出 md5 与失败输出 10/10 相同 | 同 proof 文档证据链 6–7 |
