@@ -127,10 +127,60 @@ void tb_mode2_rows_unit() {
     if (total_err) exit(1);
 }
 
+void tb_mode2_real_unit() {
+    // v7 真形状单元：覆盖板上全部 concat 段的 (wout,k,nwords) 组合 + 超 M2_ROWS=128 行的分块路径（h=130）
+    // + 行尾半字（w 非 8 的倍数时末字含源行填充字节，只比 w 以内）。黄金 = mode2_ref 逐元素。
+    struct Shape { int sc, h, w, wout, k; } sh[4] = {
+        {16, 80, 80, 3, 12},    // model.2：rs=96，w=80（10 字恰满）
+        {32, 40, 40, 2, 8},     // model.4：rs=64，w=40（5 字恰满）
+        {128, 10, 10, 1, 4},    // SPPF/P3：rs=32，w=10（2 字，末字后 6B 为填充）
+        {2, 130, 20, 1, 4},     // 超 128 行 → 两块；w=20（3 字，末字后 4B 为填充）
+    };
+    struct KV { int za, Ma, ls, zo; } kv[2] = { {5, (int)0x6F0972CA, 2, -3}, {-128, (int)0x5253D2E5, -3, 120} };
+    int total_err = 0;
+    for (int s = 0; s < 4; s++) {
+        const int sc = sh[s].sc, h = sh[s].h, w = sh[s].w, wout = sh[s].wout, k = sh[s].k;
+        const int nwrow = (w + 7) / 8, STin = h * wout, P = h * k;
+        const int src_words = sc * STin, dst_words = sc * P;
+        std::vector<ap_uint<256> > in2(src_words), acc2(8);
+        std::vector<ap_uint<64> > out2(dst_words);
+        for (int i = 0; i < src_words * 32; i++) {
+            const int v = ((i * 7 + s * 31) % 256) - 128;     // [-128,127] 确定性铺满
+            in2[i / 32].range((i % 32) * 8 + 7, (i % 32) * 8) = (ap_uint<8>)v;
+        }
+        for (int t = 0; t < 2; t++) {
+            for (int i = 0; i < dst_words; i++) out2[i] = 0xA5A5A5A5A5A5A5A5ULL;   // 预填毒值
+            conv_engine(in2.data(), in2.data(), out2.data(), acc2.data(), 0,
+                        sc, 0, 0, 0, h, wout, k, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                        2, nwrow, kv[t].za, 0, kv[t].Ma, 0, kv[t].ls, kv[t].zo,
+                        P, 0, STin, 0, 0, 0, 0, 0, 0, 0);
+            int err = 0, first = -1, ncmp = 0;
+            for (int ch = 0; ch < sc; ch++)
+                for (int r = 0; r < h; r++)
+                    for (int i = 0; i < nwrow; i++)
+                        for (int b = 0; b < 8 && i * 8 + b < w; b++) {
+                            const int sb = (ch * STin + r * wout) * 32 + i * 8 + b;
+                            const int idx = ch * P + r * k + i;
+                            const int got = (int8_t)out2[idx].range(b * 8 + 7, b * 8);
+                            const int8_t code = (int8_t)in2[sb / 32].range((sb % 32) * 8 + 7, (sb % 32) * 8);
+                            const int exp = mode2_ref(code, kv[t].za, kv[t].Ma, kv[t].ls, kv[t].zo);
+                            ncmp++;
+                            if (got != exp) { if (first < 0) first = idx * 64 + b * 8; err++; }
+                        }
+            total_err += err;
+            printf("MODE2_REAL s%d sc=%d h=%d w=%d wout=%d k=%d t%d ERR=%d/%d first=%d\n",
+                   s, sc, h, w, wout, k, t, err, ncmp, first);
+        }
+    }
+    printf(total_err ? "MODE2_REAL_FAIL\n" : "MODE2_REAL_PASS\n");
+    if (total_err) exit(1);
+}
+
 int main() {
     setvbuf(stdout, NULL, _IONBF, 0);
     tb_mode2_unit();
     tb_mode2_rows_unit();
+    tb_mode2_real_unit();
     // R3-slim：tb_mode34_unit 已随引擎 mode 3/4 删除（mode 3/4 回 ARM 软件，见 pl_full.cpp glue）。
     // cosim 最小化开关：只跑 mode 2 单元（RTL 仿整网 65 层要数小时；定位板上 mode 2 挂死用）
     if (getenv("ENGINE_TB_MODE2_ONLY")) { printf("MODE2_ONLY_DONE\n"); return 0; }

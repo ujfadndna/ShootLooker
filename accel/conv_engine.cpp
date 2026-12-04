@@ -117,6 +117,9 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
 //    （II=1 合同不受限——2020.2 对改名副本 pl_requant_1 不受 instances=pl_requant 伞限制，见报告）。
 // 寄存器调用合同（pl_requant 数值语义）逐位不变：INLINE off / ALLOCATION 只改硬件共享，csim 已证。
 // （INLINE off 位于 pl_requant.h 函数体内。）
+// v7（12-05）：mode 2 改整平面两段式后不再有行级排空，共享实例数直接决定吞吐（II=8/共享 1 份 → concat ~11ms；
+// 2 份 → II=4 ~6ms，但综合后 LUT 42710 > 42000 门被拦（slim7 41711，+999）→ Slice 99.5% 贴顶，取 1 份；
+// 第 2 份等 S2e-1 腾出面积后再加）。
 #pragma HLS ALLOCATION function instances=pl_requant limit=1
 #pragma HLS ALLOCATION function instances=mul32u limit=1
 #pragma HLS ALLOCATION function instances=mul32u limit=1
@@ -180,36 +183,48 @@ void conv_engine(ap_uint<256>* in, ap_uint<256>* wp, ap_uint<64>* out,
     // 与 W 侧按 g 环尾排队的 4 拍不匹配（HP 口 AXI 协议违例即永久卡死）；2020.2 cosim 被
     // 双口 m_axi 束 depth=0 的工具 bug 挡住（gmem0 的 in/acc_buf），波形无法取证，故改形状绕开。
     else if (mode == 2) {
-        // v6（收尾计划 S2d-1）：多行一次调用——驱动每 concat 段 1 次而非每行 1 次（61,440 次/帧的
-        // 寄存器写+握手开销砍到 39 次）。寄存器复用（无签名变更）：cin=段通道数 sc、hout=每通道
-        // 行数 h、wout=源行距(256b 字=rs/32)、k=目的行距(64b 字=rs/8)、STin=源通道距(256b 字)、
-        // P=目的通道距(64b 字)、nwords=每行 64 位字数 ceil(w/8)；za/zb/Ma/ls/zo 同 v4b。
-        // 读形态=v4b 板上已验证款：直读 in[]（同一 256b 字重复读 ≤4 次，4× 读放大在
-        // 359MB/s 带宽下无碍）——不用行缓冲：rbuf BRAM 两段式在板上出 Stage A/B 跨 BRAM
-        // 读-写竞态（csim 建模不了，探针 dump 与全网 out0 双实锤），v4b 直读款无此风险。
-        // 写形状=单拍一字（法则 2）。za/ls 同 v4b（串行 requant）。
+        // v7（S2d-1 性能收口，12-05）：整平面两段式。Stage A 把一段通道平面按行序突发读进 BRAM 行缓冲，
+        // Stage B 用一个跨行不断流的平铺循环排水（写形状=法则 2：每迭代恰写一个 64 位字）。
+        // Why 不逐行（v5 slim7 实测 50ms）：每行一次突发读 + 流水按行排空，38,400 行折合 ~130 拍/行。
+        // Why 不嵌套（v6 实测 LUT 52227 超门）：HLS 拉平嵌套时为反推 (行,字) 生成 2 个 63÷32 取余单元；
+        //       这里行/字/缓冲索引/目的偏移全是循环携带的增量计数器（比较+加法），零除法。
+        // 寄存器合同与 v5/v6 相同：cin=段通道数 sc、hout=每通道行数 h、wout=源行距(256b 字=rs/32)、
+        // k=目的行距(64b 字=rs/8)、STin=源通道距(256b 字)、P=目的通道距(64b 字)、nwords=每行 64 位字数 ceil(w/8)。
+        // 数值链与 v4b 逐位相同（pl_requant 串行实例，共享数见函数顶 ALLOCATION）。
+        // 行内末字超出 w 的字节照写（源行填充字节的 requant 结果，与 v4b/slim7 行为一致，下游不消费）。
+        const int M2_ROWS = 128;                    // 每块最多驻留行数：rbuf = 128 行 × 3 字 = 384 × 256b（4 列 BRAM）
+        ap_uint<256> rbuf[M2_ROWS * 3];
+#pragma HLS BIND_STORAGE variable=rbuf type=ram_2p impl=bram
         ap_uint<256>* src = in;
         ap_uint<64>* dst = out;
         for (int ch = 0; ch < cin; ch++) {
-            for (int r = 0; r < hout; r++) {
-                for (int i = 0; i < nwords; i++) {
+            for (int r0 = 0; r0 < hout; r0 += M2_ROWS) {
+                const int nr = (hout - r0 < M2_ROWS) ? (hout - r0) : M2_ROWS;
+                const int nsrc = nr * wout;
+                for (int t = 0; t < nsrc; t++) {
 #pragma HLS PIPELINE II=1
-                    const ap_uint<256> w256 = src[i >> 2];
-                    const int lane = i & 3;
+                    rbuf[t] = src[r0 * wout + t];
+                }
+                int i = 0, bidx = 0, doff = r0 * k;     // i=行内 64 位字序号；bidx=缓冲内行首字；doff=目的 64 位字偏移
+                for (int t = 0; t < nr * nwords; t++) {
+#pragma HLS PIPELINE II=1
+                    const ap_uint<256> w256 = rbuf[bidx + (i >> 2)];
                     ap_uint<64> ow = 0;
                     for (int g = 0; g < 8; g++) {
 #pragma HLS UNROLL
-                        const int e = lane * 8 + g;
+                        const int e = (i & 3) * 8 + g;
                         const ap_int<9> da = (ap_int<9>)((ap_int<8>)w256.range(e * 8 + 7, e * 8)) - (ap_int<9>)za;
                         ow = (ow >> 8) | ((ap_uint<64>)((ap_uint<8>)pl_requant(da, 0, Ma, ls, zo)) << 56);
                     }
-                    dst[i] = ow;
+                    dst[doff] = ow;
+                    const bool last = (i == nwords - 1);      // 行尾：目的跳到下一行基址，缓冲跳到下一行首字
+                    i = last ? 0 : i + 1;
+                    doff = last ? doff + k - (nwords - 1) : doff + 1;
+                    bidx = last ? bidx + wout : bidx;
                 }
-                src += wout;
-                dst += k;
             }
-            src += STin - hout * wout;
-            dst += P - hout * k;
+            src += STin;
+            dst += P;
         }
         return;
     }
