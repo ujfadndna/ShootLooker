@@ -2,18 +2,18 @@
 # -*- coding: utf-8 -*-
 """可见光骨架实时上位机（工程项 E8）：连板端 `pose_live`（TCP :5000），画 COCO-17 骨架。
 
-协议见 host/protocol.py，板端见 deploy/zynq/pose_live.cpp：
+协议见 tools/host/protocol.py，板端见 deploy/zynq/pose_live.cpp：
   每个节拍收 IRYR(JSON) + IRYF(320×320 RGB 原始帧，相机实时模式跟在 IRYR 后)。
   JSON.boxes 每框 6+51 数 = [x1,y1,x2,y2,conf,cls, k0x,k0y,k0v, ... k16x,k16y,k16v]，
   坐标一律**源图 640×480 系**（板端 decode 已做 letterbox 逆变换；12-03 实锤修正，
   旧注释误写 320 letterbox 系），框是角点格式（非 xywh）。
   画布 640×640 = 内容 640×480 居中：x 1:1、y +80（与 scripts/render_skeleton.py 同映射）。
 用法:
-  python host/pose_view.py [--host 192.168.1.100] [--port 5000] [--no-frame]
+  python tools/host/pose_view.py [--host 192.168.1.100] [--port 5000] [--no-frame]
                            [--record | --save out/pose_view_capture.avi] [--save-jsonl out/seq.jsonl]
-  python host/pose_view.py --demo          # 不连网：内置假 JSON + 渐变假帧，验证画骨架
+  python tools/host/pose_view.py --demo          # 不连网：内置假 JSON + 渐变假帧，验证画骨架
 交互: q / ESC 退出；R 开/关录制（out/rec_时间戳.avi + 同名 .jsonl，pose_temporal.py 可直接吃）；断线每 3 s 自动重连；Ctrl+C 干净退出。
-无头自检: POSE_VIEW_HEADLESS=1 python host/pose_view.py --demo   # 跳过 imshow，只写 out/pose_view_demo.png
+无头自检: POSE_VIEW_HEADLESS=1 python tools/host/pose_view.py --demo   # 跳过 imshow，只写 out/pose_view_demo.png
 """
 import argparse
 import json

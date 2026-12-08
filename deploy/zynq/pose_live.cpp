@@ -34,6 +34,8 @@ struct Args {
     float conf = 0.25f;
     float iou = 0.45f;
     int cam_w = 640, cam_h = 480;
+    int dump_every = 0;              // 诊断：每 N 帧落盘 (rgb, out0, json) 三件套
+    const char* dump_dir = "out_dump";
 };
 
 bool send_all(int c, const char* buf, size_t n) {
@@ -102,6 +104,8 @@ int main(int argc, char** argv) {
         else if (s == "--ops") a.ops = next();
         else if (s == "--conf") a.conf = atof(next());
         else if (s == "--iou") a.iou = atof(next());
+        else if (s == "--dump-every") a.dump_every = atoi(next());
+        else if (s == "--dump-dir") a.dump_dir = next();
         else { fprintf(stderr, "unknown arg %s\n", s.c_str()); return 2; }
     }
 
@@ -125,6 +129,7 @@ int main(int argc, char** argv) {
     // 推理线程：取最新帧 → letterbox → PlFull → 解码 → 打 JSON
     std::thread infer([&]() {
         std::vector<uint8_t> yuyv(a.cam_w * a.cam_h * 2), rgb;
+        long frames_done = 0;
         while (running) {
             if (!cam_ok) { usleep(500 * 1000); continue; }
             unsigned n = cam.latest(yuyv.data(), (unsigned)yuyv.size());   // 只保留最新帧（V4l2Capture 语义）
@@ -174,6 +179,20 @@ int main(int argc, char** argv) {
                 live.frame = rgb;
                 live.has = true;
             }
+            // 诊断三件套：同一拍的 (模型输入帧, 引擎原始 out0, 解码 JSON) 落盘，PC 端逐行对拍用
+            if (a.dump_every > 0 && (frames_done % a.dump_every) == 0) {
+                char p1[512], p2[512], p3[512];
+                snprintf(p1, sizeof p1, "%s/d%06ld.rgb", a.dump_dir, frames_done);
+                snprintf(p2, sizeof p2, "%s/d%06ld.out0.bin", a.dump_dir, frames_done);
+                snprintf(p3, sizeof p3, "%s/d%06ld.json", a.dump_dir, frames_done);
+                FILE* f1 = fopen(p1, "wb");
+                if (f1) { fwrite(rgb.data(), 1, rgb.size(), f1); fclose(f1); }
+                FILE* f2 = fopen(p2, "wb");
+                if (f2) { fwrite(out0.data(), 4, out0.size(), f2); fclose(f2); }
+                FILE* f3 = fopen(p3, "wb");
+                if (f3) { fwrite(json.data(), 1, json.size(), f3); fclose(f3); }
+            }
+            ++frames_done;
         }
     });
 

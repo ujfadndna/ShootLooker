@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """实时上位机（相机实时模式）：连上板端 `ir_infer --live`，逐帧显示画面、检测框、警戒区与延迟面板。
 
-协议见 host/protocol.py：板端每帧推 IRYR(JSON) + IRYF(320×320 RGB)；上位机用 IRYZ 下发警戒区（320×320 坐标）。
+协议见 tools/host/protocol.py：板端每帧推 IRYR(JSON) + IRYF(320×320 RGB)；上位机用 IRYZ 下发警戒区（320×320 坐标）。
 用法:
-  python host/live_view.py --host 192.168.1.100 [--port 5000] [--record-gif docs/results/demo_live.gif --frames 120]
-  python host/live_view.py --host 127.0.0.1 --headless-frames 30        # 不开窗口，无界面跑 N 帧（自检 / 录 GIF）
+  python tools/host/live_view.py --host 192.168.1.100 [--port 5000] [--record-gif docs/results/demo_live.gif --frames 120]
+  python tools/host/live_view.py --host 127.0.0.1 --headless-frames 30        # 不开窗口，无界面跑 N 帧（自检 / 录 GIF）
 交互: 左键依次点出警戒区顶点，双击闭合并下发；右键清除警戒区。
 """
 import argparse
